@@ -834,7 +834,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 )
         except Exception:
             pass
-        return wrapped({"action": None})
+        return wrapped(None)
 
     def progress_triggers(secret: str, item: dict) -> dict[str, str]:
         item_id = str(item.get("Id") or "")

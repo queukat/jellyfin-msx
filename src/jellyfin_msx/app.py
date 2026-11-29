@@ -1146,6 +1146,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         skip_triggers = await fetch_skip_props(secret, device, item_id)
         sources = item.get("MediaSources") or []
         next_by_dub: dict[str, tuple[str, str]] = {}
+        prev_by_dub: dict[str, tuple[str, str]] = {}
         if parent_id:
             try:
                 season = await jellyfin.json(
@@ -1169,6 +1170,13 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                         nname = str(ns.get("Name") or "").strip()
                         if nname and ns.get("Id"):
                             next_by_dub[nname] = (nxt_id, str(ns["Id"]))
+                if cur_idx > 0:
+                    prv = eps[cur_idx - 1]
+                    prv_id = identifier(prv.get("Id"))
+                    for ps in prv.get("MediaSources") or []:
+                        pname = str(ps.get("Name") or "").strip()
+                        if pname and ps.get("Id"):
+                            prev_by_dub[pname] = (prv_id, str(ps["Id"]))
             except Exception:
                 pass
         s = item.get("ParentIndexNumber")
@@ -1187,6 +1195,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 subtitle=-1,
             )
             complete_action = "player:stop"
+            nav_props = dict(skip_triggers)
             if dname in next_by_dub:
                 nxt_id, nxt_src = next_by_dub[dname]
                 nxt_target = device_url(
@@ -1200,8 +1209,28 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 complete_action = (
                     "video:resolve:" + nxt_target + "&platform={PLATFORM}&player={PLAYER}"
                 )
+                nav_props["button:next:enable"] = "true"
+                nav_props["button:next:action"] = complete_action
+            else:
+                nav_props["button:next:enable"] = "false"
+            if dname in prev_by_dub:
+                prv_id, prv_src = prev_by_dub[dname]
+                prv_target = device_url(
+                    secret,
+                    "play.json",
+                    item_id=prv_id,
+                    media_source_id=prv_src,
+                    force="false",
+                    subtitle=-1,
+                )
+                nav_props["button:prev:enable"] = "true"
+                nav_props["button:prev:action"] = (
+                    "video:resolve:" + prv_target + "&platform={PLATFORM}&player={PLAYER}"
+                )
+            else:
+                nav_props["button:prev:enable"] = "false"
             props = make_player_props(
-                secret, item, complete_action=complete_action, extra_triggers=skip_triggers
+                secret, item, complete_action=complete_action, extra_triggers=nav_props
             )
             entries.append(
                 button(

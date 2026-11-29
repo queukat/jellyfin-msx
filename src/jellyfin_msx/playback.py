@@ -541,6 +541,7 @@ async def _resolve(
         "event": "playback_decision",
         "mode": mode,
         "display_lines": display_lines,
+        "local_path": None if selected.get("IsRemote") else selected.get("Path"),
         "profile": PROFILE_NAME,
         "device_model": MODEL,
         "profile_basis": PROFILE_BASIS,

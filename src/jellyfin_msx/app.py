@@ -1599,7 +1599,10 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         final_url = stream_url
         if speed_streamer.speed != 1.0:
             try:
-                job_id = await speed_streamer.start(stream_url, speed_streamer.speed)
+                src_input = decision.get("local_path") or stream_url
+                if isinstance(src_input, str) and not src_input.startswith(("http://", "https://")) and not Path(src_input).exists():
+                    src_input = stream_url
+                job_id = await speed_streamer.start(src_input, speed_streamer.speed)
                 final_url = device_url(secret, f"speed-hls/{job_id}/index.m3u8")
                 player_label = f"{{txt:{PURPLE}:{speed_streamer.speed:g}x}} • {player_label}"
             except Exception as exc:

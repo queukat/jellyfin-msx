@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from html import escape
 from pathlib import Path
 from typing import Annotated
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 from fastapi import FastAPI, Form, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -34,6 +34,7 @@ from .playback import (
     resume_ticks,
 )
 from .presentation import ACCENT, INK, PAIR_CSS, PURPLE, SURFACE
+from .speed_stream import ALLOWED_SPEEDS, SpeedStreamer
 from .state import State
 from .subtitles import OFFICIAL_ORIGINS, SubtitleResources
 
@@ -54,6 +55,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
     jellyfin = Jellyfin(settings, transport)
     subtitles = SubtitleResources(jellyfin, state)
     lifecycle = Lifecycle(clock=state.clock, maximum=settings.max_states)
+    speed_streamer = SpeedStreamer()
     # Native playback needs bearer URLs. Never emit request URLs from HTTP client logs.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
@@ -74,6 +76,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 await task
             except asyncio.CancelledError:
                 pass
+            speed_streamer.stop()
             await jellyfin.client.aclose()
 
     app = FastAPI(
@@ -719,8 +722,9 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 )
                 for seg in segs:
                     seg_type = str(seg["Type"])
-                    start_s = max(1, seg["StartTicks"] // 10_000_000)
-                    end_s = seg["EndTicks"] // 10_000_000
+                    spd = speed_streamer.speed
+                    start_s = max(1, int((seg["StartTicks"] // 10_000_000) / spd))
+                    end_s = int((seg["EndTicks"] // 10_000_000) / spd)
                     hide_s = min(start_s + 12, end_s)
                     props[f"trigger:{start_s}"] = "panel:" + device_url(
                         secret, "skip.json", only=seg_type, **base_params
@@ -753,7 +757,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             st = seg.get("StartTicks")
             en = seg.get("EndTicks")
             if isinstance(st, int) and isinstance(en, int) and en > st + 3 * 10_000_000:
-                end_s = en // 10_000_000
+                end_s = int((en // 10_000_000) / speed_streamer.speed)
                 start_lbl = position_label(st)
                 end_lbl = position_label(en)
                 near_end = isinstance(dur_ticks, int) and dur_ticks > 0 and (dur_ticks - en) <= 20 * 10_000_000
@@ -866,8 +870,8 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         item_id = str(item.get("Id") or "")
         props = {
             "control:type": "extended",
-            "button:speed:enable": "true",
-            "button:speed:display": "true",
+            "button:speed:enable": "false",
+            "button:speed:display": "false",
             "trigger:back": "player:eject",
             "trigger:complete": complete_action,
         }
@@ -961,6 +965,11 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         items += [
             {"type": "separator"},
             {
+                "icon": "fast-forward",
+                "label": f"Скорость: {speed_streamer.speed:g}x",
+                "data": device_url(secret, "speed.json"),
+            },
+            {
                 "icon": "info",
                 "label": "Диагностика",
                 "data": device_url(secret, "diagnostics.json"),
@@ -972,6 +981,45 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             "reuse": False,
             "menu": items,
         }
+
+    @app.get("/msx/device/{secret}/speed.json")
+    async def speed_menu(secret: str):
+        state.get(secret)
+        labels = {
+            1.0: "1.0x — обычная (без перекодировки)",
+            1.25: "1.25x — ускоренная (через ffmpeg)",
+            1.5: "1.5x — быстрая (через ffmpeg)",
+        }
+        entries = []
+        for spd in ALLOWED_SPEEDS:
+            active = speed_streamer.speed == spd
+            prefix = "✓ " if active else ""
+            entries.append(
+                button(
+                    prefix + labels[spd],
+                    "menu:" + device_url(secret, "set-speed.json", value=spd),
+                    color=ACCENT if active else SURFACE,
+                    focus=active,
+                )
+            )
+        return content(f"Скорость воспроизведения ({speed_streamer.speed:g}x)", entries)
+
+    @app.get("/msx/device/{secret}/set-speed.json")
+    async def set_speed_action(secret: str, value: float = 1.0):
+        state.get(secret)
+        speed_streamer.set_speed(value)
+        return await menu(secret)
+
+    @app.get("/msx/device/{secret}/speed-hls/{job_id}/{filename}")
+    async def speed_hls_file(secret: str, job_id: str, filename: str):
+        state.get(secret)
+        target = speed_streamer.resolve_file(job_id, filename)
+        if not target:
+            raise PortalError(404, "Speed stream segment not found.")
+        media_type = (
+            "application/vnd.apple.mpegurl" if filename.endswith(".m3u8") else "video/MP2T"
+        )
+        return Response(target.read_bytes(), media_type=media_type)
 
     @app.get("/msx/device/{secret}/resume.json")
     async def resume_items(secret: str):
@@ -1548,7 +1596,17 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             )
         except Exception:
             pass
-        payload = {"url": stream_url, "label": player_label}
+        final_url = stream_url
+        if speed_streamer.speed != 1.0:
+            try:
+                job_id = await speed_streamer.start(stream_url, speed_streamer.speed)
+                final_url = device_url(secret, f"speed-hls/{job_id}/index.m3u8")
+                player_label = f"{{txt:{PURPLE}:{speed_streamer.speed:g}x}} • {player_label}"
+            except Exception as exc:
+                raise PortalError(502, f"Failed to start {speed_streamer.speed:g}x stream: {exc}") from None
+        else:
+            speed_streamer.stop()
+        payload = {"url": final_url, "label": player_label}
         if skip_triggers:
             payload["properties"] = skip_triggers
         return wrapped(payload)

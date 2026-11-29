@@ -341,6 +341,36 @@ async def _resolve(
         direct_hls_url = urlunsplit(
             (jf_parts.scheme, jf_parts.netloc, src_parts.path, src_parts.query, "")
         )
+        # Unwrap nested HLS master playlists (#EXT-X-STREAM-INF) into a direct media
+        # playlist URL, since legacy Vewd players struggle with non-standard master tags.
+        try:
+            resp = await jellyfin.client.get(direct_hls_url, timeout=8)
+            if resp.status_code == 200 and "#EXT-X-STREAM-INF" in resp.text:
+                lines = [ln.strip() for ln in resp.text.splitlines() if ln.strip()]
+                best_bw, best_uri = -1, None
+                for idx_ln, ln in enumerate(lines):
+                    if ln.startswith("#EXT-X-STREAM-INF") and idx_ln + 1 < len(lines):
+                        nxt_ln = lines[idx_ln + 1]
+                        if nxt_ln.startswith("#"):
+                            continue
+                        bw = 0
+                        for part in ln.split(","):
+                            if "BANDWIDTH=" in part and "AVERAGE" not in part:
+                                try:
+                                    bw = int(part.split("=", 1)[1].strip())
+                                except ValueError:
+                                    pass
+                        if bw >= best_bw:
+                            best_bw, best_uri = bw, nxt_ln
+                if best_uri:
+                    if best_uri.startswith("/"):
+                        direct_hls_url = urlunsplit(
+                            (jf_parts.scheme, jf_parts.netloc, "", "", "")
+                        ) + best_uri
+                    elif best_uri.startswith(("http://", "https://")):
+                        direct_hls_url = best_uri
+        except Exception:
+            pass
         series_name = item.get("SeriesName")
         s_num = item.get("ParentIndexNumber")
         e_num = item.get("IndexNumber")

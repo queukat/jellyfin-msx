@@ -382,11 +382,14 @@ async def _resolve(
         else:
             yr = item.get("ProductionYear")
             display_lines = [str(item.get("Name", "Video")), str(yr)] if yr else [str(item.get("Name", "Video"))]
+        rt = selected.get("RunTimeTicks") or item.get("RunTimeTicks")
+        dur_s = (rt / 10_000_000) if isinstance(rt, int) and rt > 0 else 0.0
         return direct_hls_url, {
             "id": secrets.token_hex(8),
             "event": "playback_decision",
             "mode": "DirectHLS",
             "display_lines": display_lines,
+            "duration_s": dur_s,
         }
     file_proof = None
     if original_file.enabled(jellyfin.settings):
@@ -536,12 +539,15 @@ async def _resolve(
     else:
         yr = item.get("ProductionYear")
         display_lines = [str(item.get("Name", "Video")), str(yr)] if yr else [str(item.get("Name", "Video"))]
+    rt = selected.get("RunTimeTicks") or item.get("RunTimeTicks")
+    dur_s = (rt / 10_000_000) if isinstance(rt, int) and rt > 0 else 0.0
     diagnostic = {
         "id": secrets.token_hex(8),
         "event": "playback_decision",
         "mode": mode,
         "display_lines": display_lines,
         "local_path": None if selected.get("IsRemote") else selected.get("Path"),
+        "duration_s": dur_s,
         "profile": PROFILE_NAME,
         "device_model": MODEL,
         "profile_basis": PROFILE_BASIS,

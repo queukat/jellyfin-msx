@@ -1,4 +1,5 @@
 import asyncio
+import math
 import re
 import secrets
 import shutil
@@ -7,7 +8,8 @@ import tempfile
 from pathlib import Path
 
 ALLOWED_SPEEDS = (1.0, 1.25, 1.5)
-SAFE_FILE = re.compile(r"^(index\.m3u8|seg_[0-9]{4,6}\.ts)$")
+SEG_SECONDS = 4
+SAFE_FILE = re.compile(r"^(index\.m3u8|seg_([0-9]{4,6})\.ts)$")
 
 
 class SpeedStreamer:
@@ -20,6 +22,7 @@ class SpeedStreamer:
         self._proc: subprocess.Popen | None = None
         self._job_id: str | None = None
         self._job_dir: Path | None = None
+        self._duration: float = 0.0
 
     def set_speed(self, speed: float) -> float:
         if speed not in ALLOWED_SPEEDS:
@@ -44,8 +47,9 @@ class SpeedStreamer:
             shutil.rmtree(self._job_dir, ignore_errors=True)
         self._job_id = None
         self._job_dir = None
+        self._duration = 0.0
 
-    async def start(self, source_url: str, speed: float) -> str:
+    async def start(self, source_url: str, speed: float, orig_duration_s: float = 0.0) -> str:
         self.stop()
         job_id = secrets.token_hex(8)
         job_dir = self.root / job_id
@@ -77,8 +81,10 @@ class SpeedStreamer:
             "23",
             "-pix_fmt",
             "yuv420p",
-            "-g",
-            "48",
+            "-force_key_frames",
+            f"expr:gte(t,n_forced*{SEG_SECONDS})",
+            "-sc_threshold",
+            "0",
             "-maxrate",
             "4000k",
             "-bufsize",
@@ -92,11 +98,11 @@ class SpeedStreamer:
             "-f",
             "hls",
             "-hls_time",
-            "4",
+            str(SEG_SECONDS),
             "-hls_list_size",
             "0",
             "-hls_playlist_type",
-            "event",
+            "vod",
             "-hls_segment_filename",
             seg_pattern,
             str(playlist),
@@ -110,20 +116,69 @@ class SpeedStreamer:
         )
         self._job_id = job_id
         self._job_dir = job_dir
+        self._duration = (orig_duration_s / speed) if orig_duration_s > 0 else 0.0
 
-        for _ in range(60):
+        # Wait until seg_0000.ts is fully finalized (seg_0001.ts started or ffmpeg exited)
+        seg0 = job_dir / "seg_0000.ts"
+        seg1 = job_dir / "seg_0001.ts"
+        for _ in range(75):
             if self._proc.poll() is not None:
                 break
-            if playlist.exists() and ".ts" in playlist.read_text(encoding="utf-8", errors="ignore"):
+            if seg0.exists() and seg1.exists():
                 return job_id
             await asyncio.sleep(0.2)
-        if playlist.exists():
+        if seg0.exists() or playlist.exists():
             return job_id
         self.stop()
         raise RuntimeError("ffmpeg failed to start speed stream")
 
-    def resolve_file(self, job_id: str, filename: str) -> Path | None:
-        if job_id != self._job_id or not self._job_dir or not SAFE_FILE.fullmatch(filename):
+    def build_vod_manifest(self, job_id: str) -> bytes | None:
+        if job_id != self._job_id or not self._job_dir:
             return None
+        playlist = self._job_dir / "index.m3u8"
+        if playlist.exists():
+            text = playlist.read_text(encoding="utf-8", errors="ignore")
+            if "#EXT-X-ENDLIST" in text:
+                return text.encode("utf-8")
+        if self._duration > 0:
+            full_count = int(self._duration // SEG_SECONDS)
+            rem = self._duration - full_count * SEG_SECONDS
+            lines = [
+                "#EXTM3U",
+                "#EXT-X-VERSION:3",
+                f"#EXT-X-TARGETDURATION:{SEG_SECONDS + 1}",
+                "#EXT-X-MEDIA-SEQUENCE:0",
+                "#EXT-X-PLAYLIST-TYPE:VOD",
+            ]
+            for i in range(full_count):
+                lines.append(f"#EXTINF:{SEG_SECONDS:.3f},")
+                lines.append(f"seg_{i:04d}.ts")
+            if rem >= 0.25:
+                lines.append(f"#EXTINF:{rem:.3f},")
+                lines.append(f"seg_{full_count:04d}.ts")
+            lines.append("#EXT-X-ENDLIST")
+            return ("\n".join(lines) + "\n").encode("utf-8")
+        if playlist.exists():
+            return playlist.read_bytes()
+        return None
+
+    async def wait_segment(self, job_id: str, filename: str, timeout: float = 20.0) -> bytes | None:
+        if job_id != self._job_id or not self._job_dir:
+            return None
+        m = SAFE_FILE.fullmatch(filename)
+        if not m or not m.group(2):
+            return None
+        idx = int(m.group(2))
         target = self._job_dir / filename
-        return target if target.exists() else None
+        next_seg = self._job_dir / f"seg_{idx + 1:04d}.ts"
+        steps = max(1, int(timeout / 0.15))
+        for _ in range(steps):
+            if job_id != self._job_id:
+                return None
+            proc_done = self._proc is None or self._proc.poll() is not None
+            if target.exists() and (next_seg.exists() or proc_done):
+                return target.read_bytes()
+            if proc_done:
+                return target.read_bytes() if target.exists() else None
+            await asyncio.sleep(0.15)
+        return target.read_bytes() if target.exists() else None

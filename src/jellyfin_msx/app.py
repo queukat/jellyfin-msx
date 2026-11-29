@@ -1013,13 +1013,15 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
     @app.get("/msx/device/{secret}/speed-hls/{job_id}/{filename}")
     async def speed_hls_file(secret: str, job_id: str, filename: str):
         state.get(secret)
-        target = speed_streamer.resolve_file(job_id, filename)
-        if not target:
+        if filename == "index.m3u8":
+            data = speed_streamer.build_vod_manifest(job_id)
+            if not data:
+                raise PortalError(404, "Speed stream playlist not found.")
+            return Response(data, media_type="application/vnd.apple.mpegurl")
+        data = await speed_streamer.wait_segment(job_id, filename)
+        if not data:
             raise PortalError(404, "Speed stream segment not found.")
-        media_type = (
-            "application/vnd.apple.mpegurl" if filename.endswith(".m3u8") else "video/MP2T"
-        )
-        return Response(target.read_bytes(), media_type=media_type)
+        return Response(data, media_type="video/MP2T")
 
     @app.get("/msx/device/{secret}/resume.json")
     async def resume_items(secret: str):
@@ -1602,7 +1604,10 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 src_input = decision.get("local_path") or stream_url
                 if isinstance(src_input, str) and not src_input.startswith(("http://", "https://")) and not Path(src_input).exists():
                     src_input = stream_url
-                job_id = await speed_streamer.start(src_input, speed_streamer.speed)
+                orig_dur = float(decision.get("duration_s") or 0.0)
+                job_id = await speed_streamer.start(
+                    src_input, speed_streamer.speed, orig_duration_s=orig_dur
+                )
                 final_url = device_url(secret, f"speed-hls/{job_id}/index.m3u8")
                 player_label = f"{{txt:{PURPLE}:{speed_streamer.speed:g}x}} • {player_label}"
             except Exception as exc:

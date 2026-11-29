@@ -690,6 +690,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         )
 
     async def fetch_skip_props(secret: str, device, item_id: str) -> dict[str, str]:
+        props: dict[str, str] = {}
         try:
             data = await jellyfin.json("GET", f"/MediaSegments/{item_id}", device)
             segs = [
@@ -701,25 +702,34 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 and seg["EndTicks"] > seg["StartTicks"] + 3 * 10_000_000
             ]
             if segs:
-                return {
-                    "button:content:icon": "fast-forward",
-                    "button:content:action": "panel:"
-                    + device_url(secret, "skip.json", item_id=item_id),
-                }
+                props["button:content:icon"] = "fast-forward"
+                props["button:content:action"] = "panel:" + device_url(
+                    secret, "skip.json", item_id=item_id
+                )
+                for seg in segs:
+                    seg_type = str(seg["Type"])
+                    start_s = max(1, seg["StartTicks"] // 10_000_000)
+                    end_s = seg["EndTicks"] // 10_000_000
+                    hide_s = min(start_s + 12, end_s)
+                    props[f"trigger:{start_s}"] = "panel:" + device_url(
+                        secret, "skip.json", item_id=item_id, only=seg_type
+                    )
+                    if hide_s > start_s:
+                        props[f"trigger:{hide_s}"] = "close:skip-prompt"
         except Exception:
             pass
-        return {}
+        return props
 
     @app.get("/msx/device/{secret}/skip.json")
-    async def skip_panel(secret: str, item_id: ItemId):
+    async def skip_panel(secret: str, item_id: ItemId, only: str | None = None):
         device = state.get(secret)
         identifier(item_id)
         data = await jellyfin.json("GET", f"/MediaSegments/{item_id}", device)
-        labels = {"Intro": "Пропустить интро", "Outro": "Пропустить аутро"}
+        labels = {"Intro": "⏩ Пропустить интро", "Outro": "⏩ Пропустить аутро"}
         items = []
         for seg in data.get("Items") or []:
             seg_type = str(seg.get("Type") or "")
-            if seg_type not in labels:
+            if seg_type not in labels or (only and seg_type != only):
                 continue
             st = seg.get("StartTicks")
             en = seg.get("EndTicks")
@@ -729,16 +739,17 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 end_lbl = position_label(en)
                 items.append(
                     button(
-                        f"{labels[seg_type]} ({start_lbl} → {end_lbl})",
-                        f"player:seek:{end_s}",
+                        f"{labels[seg_type]}  ({start_lbl} → {end_lbl})",
+                        f"[close:skip-prompt|player:seek:{end_s}]",
                         color=ACCENT if seg_type == "Intro" else PURPLE,
                         focus=(len(items) == 0),
                     )
                 )
-        items.append(button("Отмена", "back", color=SURFACE))
+        items.append(button("Смотреть дальше", "close:skip-prompt", color=SURFACE))
         return {
             "type": "list",
-            "headline": "Пропуск сегментов",
+            "flag": "skip-prompt",
+            "headline": "Пропуск",
             "template": {
                 "type": "default",
                 "layout": "0,0,8,1",

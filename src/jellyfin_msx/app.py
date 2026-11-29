@@ -748,7 +748,56 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             "items": items,
         }
 
+    @app.get("/msx/device/{secret}/progress.json")
+    async def report_progress(
+        secret: str,
+        item_id: ItemId,
+        sec: Annotated[int, Query(ge=0, le=864000)] = 0,
+        watched: bool = False,
+    ):
+        device = state.get(secret)
+        identifier(item_id)
+        try:
+            if watched:
+                await jellyfin.fetch(
+                    "POST", f"/Users/{device.user_id}/PlayedItems/{item_id}", device
+                )
+            else:
+                ticks = sec * 10_000_000
+                await jellyfin.fetch(
+                    "POST",
+                    "/Sessions/Playing/Stopped",
+                    device,
+                    json={
+                        "ItemId": item_id,
+                        "PositionTicks": ticks,
+                    },
+                )
+        except Exception:
+            pass
+        return wrapped({"ok": True})
+
+    def progress_triggers(secret: str, item: dict) -> dict[str, str]:
+        item_id = str(item.get("Id") or "")
+        if not item_id:
+            return {}
+        triggers: dict[str, str] = {}
+        dur_ticks = item.get("RunTimeTicks")
+        dur_s = dur_ticks // 10_000_000 if isinstance(dur_ticks, int) and dur_ticks > 0 else 1500
+        for mark in (60, 180, 360, 600, 900, 1200, 1500, 2100, 2700, 3600, 4800, 6000):
+            if mark < int(dur_s * 0.88):
+                triggers[f"trigger:{mark}"] = "execute:" + device_url(
+                    secret, "progress.json", item_id=item_id, sec=mark
+                )
+        watched_mark = max(120, int(dur_s * 0.88))
+        if watched_mark < dur_s:
+            triggers[f"trigger:{watched_mark}"] = "execute:" + device_url(
+                secret, "progress.json", item_id=item_id, watched="true"
+            )
+        return triggers
+
     def make_player_props(
+        secret: str,
         item: dict,
         *,
         complete_action: str = "player:stop",
@@ -762,6 +811,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             "trigger:back": "player:eject",
             "trigger:complete": complete_action,
         }
+        props.update(progress_triggers(secret, item))
         if item_id:
             props["resume:key"] = f"jf:{item_id}"
         user_data = item.get("UserData")
@@ -923,7 +973,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                     series_name,
                     "video:resolve:" + target + "&platform={PLATFORM}&player={PLAYER}",
                     titleFooter=text(footer, 80),
-                    properties=make_player_props(item),
+                    properties=make_player_props(secret, item),
                 )
             img_id = item_id
             if not item.get("ImageTags", {}).get("Primary") and item.get("SeriesId"):
@@ -1063,7 +1113,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                         label,
                         "video:resolve:" + target + "&platform={PLATFORM}&player={PLAYER}",
                         playerLabel=text(label, 120),
-                        properties=make_player_props(item, complete_action="player:auto:next"),
+                        properties=make_player_props(secret, item, complete_action="player:auto:next"),
                     )
                 img_id = item_id
                 if not item.get("ImageTags", {}).get("Primary") and item.get("SeriesId"):
@@ -1140,7 +1190,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                     "video:resolve:" + nxt_target + "&platform={PLATFORM}&player={PLAYER}"
                 )
             props = make_player_props(
-                item, complete_action=complete_action, extra_triggers=skip_triggers
+                secret, item, complete_action=complete_action, extra_triggers=skip_triggers
             )
             entries.append(
                 button(
@@ -1170,7 +1220,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 force=str(force).lower(),
                 subtitle=subtitle,
             )
-            props = make_player_props(item, extra_triggers=skip_triggers)
+            props = make_player_props(secret, item, extra_triggers=skip_triggers)
             return button(
                 label,
                 "video:resolve:" + target + "&platform={PLATFORM}&player={PLAYER}",
@@ -1368,6 +1418,15 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         else:
             player_label = text(lines[0], 60)
         skip_triggers = await fetch_skip_props(secret, device, item_id)
+        try:
+            await jellyfin.fetch(
+                "POST",
+                "/Sessions/Playing",
+                device,
+                json={"ItemId": item_id, "MediaSourceId": media_source_id or item_id},
+            )
+        except Exception:
+            pass
         payload = {"url": stream_url, "label": player_label}
         if skip_triggers:
             payload["properties"] = skip_triggers

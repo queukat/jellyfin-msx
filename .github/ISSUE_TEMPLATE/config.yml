@@ -1,5 +1,0 @@
-blank_issues_enabled: false
-contact_links:
-  - name: Report a security vulnerability privately
-    url: https://github.com/alexanderhetzel/jellyfin-msx/security/advisories/new
-    about: Do not disclose vulnerabilities, credentials or private media in public issues.

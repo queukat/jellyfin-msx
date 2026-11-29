@@ -689,7 +689,13 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             activation_png(url("/pair", activation=device.activation)), media_type="image/png"
         )
 
-    async def fetch_skip_props(secret: str, device, item_id: str) -> dict[str, str]:
+    async def fetch_skip_props(
+        secret: str,
+        device,
+        item_id: str,
+        next_item_id: str | None = None,
+        next_source_id: str | None = None,
+    ) -> dict[str, str]:
         props: dict[str, str] = {}
         try:
             data = await jellyfin.json("GET", f"/MediaSegments/{item_id}", device)
@@ -702,9 +708,14 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 and seg["EndTicks"] > seg["StartTicks"] + 3 * 10_000_000
             ]
             if segs:
+                base_params = {"item_id": item_id}
+                if next_item_id:
+                    base_params["next_item_id"] = next_item_id
+                if next_source_id:
+                    base_params["next_source_id"] = next_source_id
                 props["button:content:icon"] = "fast-forward"
                 props["button:content:action"] = "panel:" + device_url(
-                    secret, "skip.json", item_id=item_id
+                    secret, "skip.json", **base_params
                 )
                 for seg in segs:
                     seg_type = str(seg["Type"])
@@ -712,7 +723,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                     end_s = seg["EndTicks"] // 10_000_000
                     hide_s = min(start_s + 12, end_s)
                     props[f"trigger:{start_s}"] = "panel:" + device_url(
-                        secret, "skip.json", item_id=item_id, only=seg_type
+                        secret, "skip.json", only=seg_type, **base_params
                     )
                     if hide_s > start_s:
                         props[f"trigger:{hide_s}"] = "close:skip-prompt"
@@ -721,9 +732,17 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         return props
 
     @app.get("/msx/device/{secret}/skip.json")
-    async def skip_panel(secret: str, item_id: ItemId, only: str | None = None):
+    async def skip_panel(
+        secret: str,
+        item_id: ItemId,
+        only: str | None = None,
+        next_item_id: ItemId | None = None,
+        next_source_id: SourceId | None = None,
+    ):
         device = state.get(secret)
         identifier(item_id)
+        item = await jellyfin.item(device, item_id)
+        dur_ticks = item.get("RunTimeTicks")
         data = await jellyfin.json("GET", f"/MediaSegments/{item_id}", device)
         labels = {"Intro": "⏩ Пропустить интро", "Outro": "⏩ Пропустить аутро"}
         items = []
@@ -737,10 +756,26 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 end_s = en // 10_000_000
                 start_lbl = position_label(st)
                 end_lbl = position_label(en)
+                near_end = isinstance(dur_ticks, int) and dur_ticks > 0 and (dur_ticks - en) <= 20 * 10_000_000
+                if seg_type == "Outro" and (near_end or not isinstance(dur_ticks, int)) and next_item_id:
+                    nxt_params = {"item_id": next_item_id, "force": "false", "subtitle": -1}
+                    if next_source_id:
+                        nxt_params["media_source_id"] = next_source_id
+                    nxt_target = device_url(secret, "play.json", **nxt_params)
+                    skip_action = (
+                        f"[close:skip-prompt|video:resolve:{nxt_target}&platform={{PLATFORM}}&player={{PLAYER}}]"
+                    )
+                    btn_title = f"⏭ Следующая серия ({start_lbl})"
+                elif seg_type == "Outro" and near_end:
+                    skip_action = "[close:skip-prompt|player:eject]"
+                    btn_title = f"⏹ Завершить серию ({start_lbl})"
+                else:
+                    skip_action = f"[close:skip-prompt|player:seek:{end_s}]"
+                    btn_title = f"{labels[seg_type]}  ({start_lbl} → {end_lbl})"
                 items.append(
                     button(
-                        f"{labels[seg_type]}  ({start_lbl} → {end_lbl})",
-                        f"[close:skip-prompt|player:seek:{end_s}]",
+                        btn_title,
+                        skip_action,
                         color=ACCENT if seg_type == "Intro" else PURPLE,
                         focus=(len(items) == 0),
                     )
@@ -1195,9 +1230,11 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 subtitle=-1,
             )
             complete_action = "player:stop"
-            nav_props = dict(skip_triggers)
-            if dname in next_by_dub:
-                nxt_id, nxt_src = next_by_dub[dname]
+            nxt_id, nxt_src = next_by_dub.get(dname, (None, None))
+            nav_props = await fetch_skip_props(
+                secret, device, item_id, next_item_id=nxt_id, next_source_id=nxt_src
+            )
+            if nxt_id and nxt_src:
                 nxt_target = device_url(
                     secret,
                     "play.json",

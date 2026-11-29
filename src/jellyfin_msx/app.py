@@ -786,7 +786,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 )
         except Exception:
             pass
-        return wrapped({"action": "none"})
+        return wrapped({"action": None})
 
     def progress_triggers(secret: str, item: dict) -> dict[str, str]:
         item_id = str(item.get("Id") or "")
@@ -797,12 +797,12 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         dur_s = dur_ticks // 10_000_000 if isinstance(dur_ticks, int) and dur_ticks > 0 else 1500
         for mark in (60, 180, 360, 600, 900, 1200, 1500, 2100, 2700, 3600, 4800, 6000):
             if mark < int(dur_s * 0.88):
-                triggers[f"trigger:{mark}"] = "execute:" + device_url(
+                triggers[f"trigger:{mark}"] = "execute:silent:" + device_url(
                     secret, "progress.json", item_id=item_id, sec=mark
                 )
         watched_mark = max(120, int(dur_s * 0.88))
         if watched_mark < dur_s:
-            triggers[f"trigger:{watched_mark}"] = "execute:" + device_url(
+            triggers[f"trigger:{watched_mark}"] = "execute:silent:" + device_url(
                 secret, "progress.json", item_id=item_id, watched="true"
             )
         return triggers

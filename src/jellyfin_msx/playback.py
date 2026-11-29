@@ -78,10 +78,10 @@ def choose_source(item, bitrate, allow_transcoding=False, *, candidate_profile=P
 
         return min(candidates, key=preference)
     if allow_transcoding:
-        # Optional conversion hosts must not bypass this client's HD-only scope.
         fallback = next((source for source in sources if within_hd_policy(source)), None)
         if fallback:
             return fallback
+        return sources[0]
     raise PortalError(
         409,
         "No eligible stored version for this Philips profile. "
@@ -111,7 +111,8 @@ def profile(bitrate: int | None = None, allow_transcoding=False, *, candidate_pr
                 "Protocol": "hls",
                 "Context": "Streaming",
                 "MaxAudioChannels": "2",
-                "MinSegments": 2,
+                "MinSegments": 6,
+                "SegmentLength": 6,
                 "BreakOnNonKeyFrames": False,
             }
         ],
@@ -188,6 +189,8 @@ def compatibility_reasons(
         )
     if lower(video.get("Codec")) not in candidate_profile.video_codecs:
         reasons.append("Video codec is not covered by the documented candidate profile")
+    if positive_number(video.get("BitDepth")) and video["BitDepth"] > 8:
+        reasons.append("Video bit depth exceeds 8-bit hardware direct-play support")
     return reasons
 
 
@@ -313,31 +316,61 @@ async def _resolve(
     if media_source_id is None:
         selected = choose_source(item, jellyfin.settings.max_bitrate, allow_transcoding)
     else:
-        identifier(media_source_id)
         selected = next(
             (s for s in item.get("MediaSources", []) if s.get("Id") == media_source_id), None
         )
         if (
             not selected
-            or not within_hd_policy(selected)
-            or (not allow_transcoding and not compatible(selected, jellyfin.settings.max_bitrate))
+            or (not allow_transcoding and (not within_hd_policy(selected) or not compatible(selected, jellyfin.settings.max_bitrate)))
         ):
             raise PortalError(
                 409, "Selected version is no longer eligible. Reopen the item details."
             )
-    source_id = identifier(selected.get("Id"))
+    source_id = str(selected.get("Id") or "")
+    if not source_id:
+        raise PortalError(502, "Jellyfin returned a media source without an identifier.")
+    raw_path = str(selected.get("Path") or "")
+    if (
+        not force
+        and subtitle < 0
+        and raw_path.startswith(("http://127.0.0.1:", "http://localhost:"))
+        and ("format=hls" in raw_path.lower() or ".m3u8" in raw_path.lower())
+    ):
+        jf_parts = urlsplit(jellyfin.settings.jellyfin_url)
+        src_parts = urlsplit(raw_path)
+        direct_hls_url = urlunsplit(
+            (jf_parts.scheme, jf_parts.netloc, src_parts.path, src_parts.query, "")
+        )
+        series_name = item.get("SeriesName")
+        s_num = item.get("ParentIndexNumber")
+        e_num = item.get("IndexNumber")
+        ep_tag = f"S{s_num:02d}E{e_num:02d}" if isinstance(s_num, int) and isinstance(e_num, int) else ""
+        src_name = str(selected.get("Name") or "").strip()
+        if item.get("Type") == "Episode" and series_name:
+            line2_parts = [p for p in (ep_tag, src_name if len(item.get("MediaSources") or []) > 1 else "") if p]
+            display_lines = [str(series_name), " • ".join(line2_parts)] if line2_parts else [str(series_name)]
+        else:
+            yr = item.get("ProductionYear")
+            display_lines = [str(item.get("Name", "Video")), str(yr)] if yr else [str(item.get("Name", "Video"))]
+        return direct_hls_url, {
+            "id": secrets.token_hex(8),
+            "event": "playback_decision",
+            "mode": "DirectHLS",
+            "display_lines": display_lines,
+        }
     file_proof = None
     if original_file.enabled(jellyfin.settings):
         file_proof = await original_file.prepare(jellyfin, device, item_id, item, selected)
     start_ticks = resume_ticks(item, selected) if resume else 0
+    is_remote = bool(selected.get("IsRemote") or lower(selected.get("Container")) == "strm")
     body = {
         "UserId": device.user_id,
         "DeviceProfile": profile(jellyfin.settings.max_bitrate, allow_transcoding),
-        "EnableDirectPlay": not force and subtitle < 0,
-        "EnableDirectStream": False,
+        "EnableDirectPlay": not force and subtitle < 0 and not is_remote,
+        "EnableDirectStream": allow_transcoding,
         "EnableTranscoding": allow_transcoding,
-        "AllowVideoStreamCopy": False,
-        "AllowAudioStreamCopy": False,
+        "AllowVideoStreamCopy": allow_transcoding,
+        "AllowAudioStreamCopy": allow_transcoding,
         "SubtitleStreamIndex": subtitle,
         "StartTimeTicks": start_ticks,
         "MediaSourceId": source_id,
@@ -359,10 +392,14 @@ async def _resolve(
     if file_proof is not None:
         original_file.member(info, source_id)
     sources = [
-        s for s in info.get("MediaSources", []) if s.get("Id") == source_id and within_hd_policy(s)
+        s
+        for s in info.get("MediaSources", [])
+        if s.get("Id") == source_id and (allow_transcoding or within_hd_policy(s))
     ]
+    if not sources and allow_transcoding:
+        sources = info.get("MediaSources", [])
     if not sources:
-        raise PortalError(409, "Jellyfin returned no playable HD media source (1920x1080 limit).")
+        raise PortalError(409, "Jellyfin returned no playable media source.")
     direct = next(
         (
             s
@@ -383,7 +420,7 @@ async def _resolve(
         query = urlencode(
             {
                 "Static": "true",
-                "MediaSourceId": identifier(source.get("Id")),
+                "MediaSourceId": str(source.get("Id")),
                 "DeviceId": device.device_id,
                 "PlaySessionId": info.get("PlaySessionId", ""),
             }
@@ -404,7 +441,7 @@ async def _resolve(
                 "check the selected version and user permissions.",
             )
         source = next(
-            (s for s in sources if s.get("SupportsTranscoding") and s.get("TranscodingUrl")), None
+            (s for s in sources if s.get("TranscodingUrl") or s.get("DirectStreamUrl")), None
         )
         if not source and body["EnableDirectPlay"]:
             body["EnableDirectPlay"] = False
@@ -413,23 +450,34 @@ async def _resolve(
                 (
                     s
                     for s in info.get("MediaSources", [])
-                    if s.get("Id") == source_id
-                    and within_hd_policy(s)
-                    and s.get("SupportsTranscoding")
-                    and s.get("TranscodingUrl")
+                    if (s.get("Id") == source_id or not source_id)
+                    and (s.get("TranscodingUrl") or s.get("DirectStreamUrl"))
                 ),
                 None,
             )
-        if not source or lower(source.get("TranscodingSubProtocol")) != "hls":
-            raise PortalError(
-                409, "No compatible stream. Enable video/audio transcoding for this user."
+        if source and (source.get("TranscodingUrl") or source.get("DirectStreamUrl")):
+            target_url = source.get("TranscodingUrl") or source.get("DirectStreamUrl")
+            url = authenticated_url(
+                jellyfin.settings.jellyfin_url, target_url, device.token
             )
-        url = authenticated_url(
-            jellyfin.settings.jellyfin_url, source["TranscodingUrl"], device.token
-        )
-        if not urlsplit(url).path.lower().endswith(".m3u8"):
-            raise PortalError(502, "Jellyfin did not return an HLS manifest.")
-        mode = "TranscodeHLS"
+            mode = "TranscodeHLS" if source.get("TranscodingUrl") else "DirectStream"
+        else:
+            remote_source = next(
+                (
+                    s
+                    for s in sources
+                    if isinstance(s.get("Path"), str)
+                    and s["Path"].startswith(("http://", "https://"))
+                ),
+                None,
+            )
+            if not remote_source:
+                raise PortalError(
+                    409, "No compatible stream. Enable video/audio transcoding for this user."
+                )
+            source = remote_source
+            url = remote_source["Path"]
+            mode = "RemoteDirect"
     if start_ticks and resume_ticks(item, source) != start_ticks:
         raise PortalError(409, "Selected version duration changed. Reopen the item details.")
     if playback_context is not None:
@@ -441,10 +489,28 @@ async def _resolve(
             mode=mode,
             start_ticks=start_ticks,
         )
+    series_name = item.get("SeriesName")
+    s_num = item.get("ParentIndexNumber")
+    e_num = item.get("IndexNumber")
+    ep_tag = f"S{s_num:02d}E{e_num:02d}" if isinstance(s_num, int) and isinstance(e_num, int) else ""
+    src_name = str(selected.get("Name") or "").strip()
+    if item.get("Type") == "Episode" and series_name:
+        line2_parts = []
+        if ep_tag:
+            line2_parts.append(ep_tag)
+        if src_name and len(item.get("MediaSources") or []) > 1:
+            line2_parts.append(src_name)
+        elif item.get("Name") and not str(item.get("Name")).upper().startswith(ep_tag or "___"):
+            line2_parts.append(str(item["Name"]))
+        display_lines = [str(series_name), " • ".join(line2_parts)] if line2_parts else [str(series_name)]
+    else:
+        yr = item.get("ProductionYear")
+        display_lines = [str(item.get("Name", "Video")), str(yr)] if yr else [str(item.get("Name", "Video"))]
     diagnostic = {
         "id": secrets.token_hex(8),
         "event": "playback_decision",
         "mode": mode,
+        "display_lines": display_lines,
         "profile": PROFILE_NAME,
         "device_model": MODEL,
         "profile_basis": PROFILE_BASIS,

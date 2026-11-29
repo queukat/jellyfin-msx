@@ -33,11 +33,12 @@ from .playback import (
     resolve,
     resume_ticks,
 )
-from .presentation import PAIR_CSS
+from .presentation import ACCENT, INK, PAIR_CSS, PURPLE, SURFACE
 from .state import State
 from .subtitles import OFFICIAL_ORIGINS, SubtitleResources
 
 ItemId = Annotated[str, Query(pattern=r"^[a-fA-F0-9-]{32,36}$")]
+SourceId = Annotated[str, Query(pattern=r"^[a-zA-Z0-9_-]{1,128}$")]
 TEMPLATE = Path(__file__).with_name("templates").joinpath("pair.html").read_text(encoding="utf-8")
 SUBTITLE_BRIDGE = (
     Path(__file__)
@@ -579,9 +580,16 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
 
     @app.get("/msx/start.json")
     def start():
+        if state.has_local_session():
+            return {
+                "name": "Jellyfin",
+                "version": "1.0.0",
+                "welcome": "none",
+                "parameter": "menu:" + device_url("local-tv", "menu.json"),
+            }
         return {
-            "name": "Jellyfin MSX",
-            "version": "0.1.0",
+            "name": "Jellyfin",
+            "version": "1.0.0",
             "welcome": "none",
             "parameter": "content:" + url("/msx/pair.json"),
         }
@@ -636,6 +644,8 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
 
     @app.get("/msx/pair.json")
     async def pairing(request: Request):
+        if state.has_local_session():
+            return await home("local-tv")
         limit(request, "new_pair", 10)
         secret, device = state.pair()
         return activation_page(secret, device)
@@ -653,6 +663,8 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
 
     @app.get("/msx/device/{secret}/pairing.json")
     async def pairing_status(secret: str):
+        if state.has_local_session():
+            return await home("local-tv")
         # Expired/unknown grants may receive only public recovery, never a library or code.
         try:
             device = state.get(secret, authenticated=False)
@@ -677,6 +689,233 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             activation_png(url("/pair", activation=device.activation)), media_type="image/png"
         )
 
+    async def fetch_skip_triggers(device, item_id: str) -> dict[str, str]:
+        triggers: dict[str, str] = {}
+        try:
+            data = await jellyfin.json("GET", f"/MediaSegments/{item_id}", device)
+            for seg in data.get("Items") or []:
+                seg_type = str(seg.get("Type") or "")
+                if seg_type not in {"Intro", "Outro"}:
+                    continue
+                st = seg.get("StartTicks")
+                en = seg.get("EndTicks")
+                if isinstance(st, int) and isinstance(en, int):
+                    start_s = max(1, st // 10_000_000)
+                    end_s = en // 10_000_000
+                    if end_s > start_s + 3:
+                        triggers[f"trigger:{start_s}"] = f"player:seek:{end_s}"
+        except Exception:
+            pass
+        return triggers
+
+    def make_player_props(
+        item: dict,
+        *,
+        complete_action: str = "player:stop",
+        extra_triggers: dict[str, str] | None = None,
+    ) -> dict:
+        item_id = str(item.get("Id") or "")
+        props = {
+            "control:type": "extended",
+            "button:speed:enable": "true",
+            "button:speed:display": "true",
+            "trigger:back": "player:stop",
+            "trigger:complete": complete_action,
+        }
+        if item_id:
+            props["resume:key"] = f"jf:{item_id}"
+        user_data = item.get("UserData")
+        if isinstance(user_data, dict) and not user_data.get("Played"):
+            ticks = user_data.get("PlaybackPositionTicks")
+            if isinstance(ticks, int) and ticks >= 15 * 10_000_000:
+                props["trigger:load"] = f"player:seek:{ticks // 10_000_000}"
+        if extra_triggers:
+            props.update(extra_triggers)
+        return props
+
+    def make_item_cards(secret: str, items: list[dict]) -> list[dict]:
+        entries = []
+        for item in items:
+            item_id = identifier(item.get("Id"))
+            folder = item.get("IsFolder") or item.get("Type") in {"Series", "Season", "BoxSet"}
+            endpoint = "browse.json" if folder else "detail.json"
+            params = {"parent_id" if folder else "item_id": item_id}
+            title = item.get("Name", "Untitled")
+            if item.get("Type") == "Episode" and item.get("SeriesName"):
+                s = item.get("ParentIndexNumber")
+                e = item.get("IndexNumber")
+                prefix = f"S{s:02d}E{e:02d} " if isinstance(s, int) and isinstance(e, int) else ""
+                footer = f"{item.get('SeriesName')} • {prefix}{title}"
+                title = item.get("SeriesName")
+            else:
+                year = item.get("ProductionYear")
+                rating = item.get("CommunityRating")
+                parts = []
+                if year:
+                    parts.append(str(year))
+                if isinstance(rating, (int, float)):
+                    parts.append(f"★ {rating:.1f}")
+                footer = " • ".join(parts) if parts else str(item.get("Type", ""))
+            entry = button(
+                title,
+                "content:" + device_url(secret, endpoint, **params),
+                titleFooter=text(footer, 80),
+            )
+            img_id = item_id
+            if not item.get("ImageTags", {}).get("Primary") and item.get("SeriesId"):
+                img_id = identifier(item.get("SeriesId"))
+            if item.get("ImageTags", {}).get("Primary") or item.get("SeriesPrimaryImageTag"):
+                entry["image"] = device_url(secret, f"image/{img_id}")
+            entries.append(entry)
+        return entries
+
+    @app.get("/msx/device/{secret}/menu.json")
+    async def menu(secret: str):
+        device = state.get(secret)
+        result = await jellyfin.json("GET", f"/Users/{device.user_id}/Views", device)
+        icon_map = {
+            "movies": "movie",
+            "tvshows": "tv",
+            "music": "music-note",
+            "homevideos": "video-library",
+            "boxsets": "collections",
+        }
+        items = [
+            {
+                "icon": "play-circle-outline",
+                "label": "Продолжить",
+                "data": device_url(secret, "resume.json"),
+            },
+            {
+                "icon": "skip-next",
+                "label": "Далее",
+                "data": device_url(secret, "nextup.json"),
+            },
+            {
+                "icon": "fiber-new",
+                "label": "Недавние",
+                "data": device_url(secret, "latest.json"),
+            },
+            {"type": "separator"},
+        ]
+        for view in result.get("Items", []):
+            vid = identifier(view.get("Id"))
+            ctype = str(view.get("CollectionType") or "").lower()
+            items.append(
+                {
+                    "icon": icon_map.get(ctype, "folder"),
+                    "label": text(view.get("Name", "Library"), 40),
+                    "data": device_url(secret, "browse.json", parent_id=vid),
+                }
+            )
+        items += [
+            {"type": "separator"},
+            {
+                "icon": "info",
+                "label": "Диагностика",
+                "data": device_url(secret, "diagnostics.json"),
+            },
+        ]
+        return {
+            "headline": f"{{txt:{ACCENT}:Jelly}}{{txt:{PURPLE}:fin}}",
+            "cache": False,
+            "reuse": False,
+            "menu": items,
+        }
+
+    @app.get("/msx/device/{secret}/resume.json")
+    async def resume_items(secret: str):
+        device = state.get(secret)
+        result = await jellyfin.json(
+            "GET",
+            f"/Users/{device.user_id}/Items/Resume",
+            device,
+            params={"Limit": 24, "MediaTypes": "Video", "Fields": "Overview,MediaSources"},
+        )
+        entries = make_item_cards(secret, result.get("Items", []))
+        if not entries:
+            entries = [button("Пока пусто", "info:Начните смотреть любой фильм или серию.")]
+        return content("Продолжить просмотр", entries, posters=True)
+
+    @app.get("/msx/device/{secret}/nextup.json")
+    async def nextup_items(secret: str):
+        device = state.get(secret)
+        result = await jellyfin.json(
+            "GET",
+            "/Shows/NextUp",
+            device,
+            params={
+                "UserId": device.user_id,
+                "Limit": 100,
+                "Fields": "Overview,MediaSources,DateCreated",
+            },
+        )
+        raw_next = sorted(
+            result.get("Items", []),
+            key=lambda it: str(it.get("DateCreated") or ""),
+            reverse=True,
+        )[:36]
+        entries = []
+        for item in raw_next:
+            item_id = identifier(item.get("Id"))
+            sources = item.get("MediaSources") or []
+            s = item.get("ParentIndexNumber")
+            e = item.get("IndexNumber")
+            ep_tag = f"S{s:02d}E{e:02d}" if isinstance(s, int) and isinstance(e, int) else ""
+            series_name = item.get("SeriesName") or item.get("Name", "Episode")
+            footer = f"{ep_tag} • {len(sources)} озв." if (len(sources) > 1 and ep_tag) else (ep_tag or item.get("Name", ""))
+            season_id = item.get("SeasonId") or item.get("ParentId")
+            if len(sources) > 1:
+                params = {"item_id": item_id}
+                if season_id:
+                    params["parent_id"] = identifier(season_id)
+                entry = button(
+                    series_name,
+                    "content:" + device_url(secret, "dubs.json", **params),
+                    titleFooter=text(footer, 80),
+                )
+            else:
+                play_params = {"item_id": item_id, "force": "false", "subtitle": -1}
+                if sources and sources[0].get("Id"):
+                    play_params["media_source_id"] = str(sources[0]["Id"])
+                target = device_url(secret, "play.json", **play_params)
+                entry = button(
+                    series_name,
+                    "video:resolve:" + target + "&platform={PLATFORM}&player={PLAYER}",
+                    titleFooter=text(footer, 80),
+                    properties=make_player_props(item),
+                )
+            img_id = item_id
+            if not item.get("ImageTags", {}).get("Primary") and item.get("SeriesId"):
+                img_id = identifier(item.get("SeriesId"))
+            if item.get("ImageTags", {}).get("Primary") or item.get("SeriesPrimaryImageTag"):
+                entry["image"] = device_url(secret, f"image/{img_id}")
+            entries.append(entry)
+        if not entries:
+            entries = [button("Пока пусто", "info:Нет следующих серий для просмотра.")]
+        return content("Далее", entries, posters=True)
+
+    @app.get("/msx/device/{secret}/latest.json")
+    async def latest_items(secret: str):
+        device = state.get(secret)
+        result = await jellyfin.json(
+            "GET",
+            f"/Users/{device.user_id}/Items",
+            device,
+            params={
+                "SortBy": "DateCreated",
+                "SortOrder": "Descending",
+                "Recursive": "true",
+                "IncludeItemTypes": "Movie,Series",
+                "Limit": 24,
+                "Fields": "Overview,MediaSources",
+            },
+        )
+        entries = make_item_cards(secret, result.get("Items", []))
+        if not entries:
+            entries = [button("Пока пусто", "info:Недавно добавленных файлов нет.")]
+        return content("Недавно добавленные", entries, posters=True)
+
     @app.get("/msx/device/{secret}/home.json")
     async def home(secret: str):
         device = state.get(secret, authenticated=False)
@@ -694,21 +933,30 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         result = await jellyfin.json("GET", f"/Users/{device.user_id}/Views", device)
         entries = [
             button(
+                "☰ Открыть боковое меню Jellyfin",
+                "menu:" + device_url(secret, "menu.json"),
+                color=ACCENT,
+                focus=True,
+            ),
+            button("▶ Продолжить просмотр", "content:" + device_url(secret, "resume.json")),
+            button("★ Недавно добавленные", "content:" + device_url(secret, "latest.json")),
+        ]
+        entries += [
+            button(
                 item.get("Name", "Library"),
                 "content:"
                 + device_url(secret, "browse.json", parent_id=identifier(item.get("Id"))),
             )
             for item in result.get("Items", [])
         ]
-        entries += [
-            button("Diagnostics", "content:" + device_url(secret, "diagnostics.json")),
-            button("Disconnect TV", "content:" + device_url(secret, "disconnect.json")),
-        ]
-        return content("Jellyfin libraries", entries)
+        return content("Jellyfin", entries)
 
     @app.get("/msx/device/{secret}/browse.json")
     async def browse(
-        secret: str, parent_id: ItemId, offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0
+        secret: str,
+        parent_id: ItemId,
+        offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
+        dub: str | None = None,
     ):
         device = state.get(secret)
         identifier(parent_id)
@@ -719,168 +967,267 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             params={
                 "ParentId": parent_id,
                 "StartIndex": offset,
-                "Limit": 24,
-                "SortBy": "SortName",
-                "SortOrder": "Ascending",
+                "Limit": 500,
+                "SortBy": "PremiereDate,ProductionYear,SortName",
+                "SortOrder": "Descending",
                 "Recursive": "false",
                 "Fields": "Overview,MediaSources",
                 "EnableTotalRecordCount": "true",
             },
         )
-        entries = []
-        for item in result.get("Items", []):
-            item_id = identifier(item.get("Id"))
-            folder = item.get("IsFolder") or item.get("Type") in {"Series", "Season", "BoxSet"}
-            endpoint = "browse.json" if folder else "detail.json"
-            params = {"parent_id" if folder else "item_id": item_id}
-            entry = button(
-                item.get("Name", "Untitled"),
-                "content:" + device_url(secret, endpoint, **params),
-                titleFooter=text(item.get("ProductionYear", item.get("Type", ""))),
+        raw_items = result.get("Items", [])
+        all_episodes = bool(raw_items) and all(i.get("Type") == "Episode" for i in raw_items)
+        all_seasons = bool(raw_items) and all(i.get("Type") == "Season" for i in raw_items)
+        if all_episodes or all_seasons:
+            raw_items = sorted(
+                raw_items,
+                key=lambda i: (
+                    i.get("ParentIndexNumber") if isinstance(i.get("ParentIndexNumber"), int) else 9999,
+                    i.get("IndexNumber") if isinstance(i.get("IndexNumber"), int) else 9999,
+                    str(i.get("Name") or "").lower(),
+                ),
             )
-            if item.get("ImageTags", {}).get("Primary"):
-                entry["image"] = device_url(secret, f"image/{item_id}")
-            entries.append(entry)
-        total = result.get("TotalRecordCount")
-        if not isinstance(total, int):
-            total = offset + len(entries)
+        if all_episodes:
+            entries = []
+            for item in raw_items:
+                item_id = identifier(item.get("Id"))
+                sources = item.get("MediaSources") or []
+                s = item.get("ParentIndexNumber")
+                e = item.get("IndexNumber")
+                ep_tag = f"S{s:02d}E{e:02d}" if isinstance(s, int) and isinstance(e, int) else ""
+                name = item.get("Name", "Episode")
+                if len(sources) > 1 and ep_tag:
+                    label = f"{ep_tag} • {len(sources)} озв."
+                else:
+                    label = (
+                        name
+                        if (not ep_tag or name.upper().startswith(ep_tag))
+                        else f"{ep_tag} • {name}"
+                    )
+                if len(sources) > 1:
+                    entry = button(
+                        label,
+                        "content:"
+                        + device_url(secret, "dubs.json", item_id=item_id, parent_id=parent_id),
+                    )
+                else:
+                    play_params = {
+                        "item_id": item_id,
+                        "force": "false",
+                        "subtitle": -1,
+                    }
+                    if sources and sources[0].get("Id"):
+                        play_params["media_source_id"] = str(sources[0]["Id"])
+                    target = device_url(secret, "play.json", **play_params)
+                    entry = button(
+                        label,
+                        "video:resolve:" + target + "&platform={PLATFORM}&player={PLAYER}",
+                        playerLabel=text(label, 120),
+                        properties=make_player_props(item, complete_action="player:auto:next"),
+                    )
+                img_id = item_id
+                if not item.get("ImageTags", {}).get("Primary") and item.get("SeriesId"):
+                    img_id = identifier(item.get("SeriesId"))
+                if item.get("ImageTags", {}).get("Primary") or item.get("SeriesPrimaryImageTag"):
+                    entry["image"] = device_url(secret, f"image/{img_id}")
+                entries.append(entry)
+            return content("Серии", entries, posters=True)
+        entries = make_item_cards(secret, raw_items)
         if not entries:
             entries.append(button("No items available", "info:This folder has no available items."))
-        if offset + 24 < total:
+        return content("Библиотека", entries, posters=True)
+
+    @app.get("/msx/device/{secret}/dubs.json")
+    async def episode_dubs(secret: str, item_id: ItemId, parent_id: ItemId | None = None):
+        device = state.get(secret)
+        identifier(item_id)
+        item = await jellyfin.item(device, item_id)
+        skip_triggers = await fetch_skip_triggers(device, item_id)
+        sources = item.get("MediaSources") or []
+        next_by_dub: dict[str, tuple[str, str]] = {}
+        if parent_id:
+            try:
+                season = await jellyfin.json(
+                    "GET",
+                    f"/Users/{device.user_id}/Items",
+                    device,
+                    params={
+                        "ParentId": parent_id,
+                        "Limit": 100,
+                        "SortBy": "ParentIndexNumber,IndexNumber,SortName",
+                        "SortOrder": "Ascending",
+                        "Fields": "MediaSources",
+                    },
+                )
+                eps = season.get("Items", [])
+                cur_idx = next((i for i, e in enumerate(eps) if e.get("Id") == item_id), -1)
+                if 0 <= cur_idx < len(eps) - 1:
+                    nxt = eps[cur_idx + 1]
+                    nxt_id = identifier(nxt.get("Id"))
+                    for ns in nxt.get("MediaSources") or []:
+                        nname = str(ns.get("Name") or "").strip()
+                        if nname and ns.get("Id"):
+                            next_by_dub[nname] = (nxt_id, str(ns["Id"]))
+            except Exception:
+                pass
+        s = item.get("ParentIndexNumber")
+        e = item.get("IndexNumber")
+        ep_tag = f"S{s:02d}E{e:02d}" if isinstance(s, int) and isinstance(e, int) else item.get("Name", "")
+        entries = []
+        for idx, src in enumerate(sources):
+            dname = str(src.get("Name") or f"Вариант {idx + 1}").strip()
+            src_id = str(src.get("Id") or "")
+            target = device_url(
+                secret,
+                "play.json",
+                item_id=item_id,
+                media_source_id=src_id,
+                force="false",
+                subtitle=-1,
+            )
+            complete_action = "player:stop"
+            if dname in next_by_dub:
+                nxt_id, nxt_src = next_by_dub[dname]
+                nxt_target = device_url(
+                    secret,
+                    "play.json",
+                    item_id=nxt_id,
+                    media_source_id=nxt_src,
+                    force="false",
+                    subtitle=-1,
+                )
+                complete_action = (
+                    "video:resolve:" + nxt_target + "&platform={PLATFORM}&player={PLAYER}"
+                )
+            props = make_player_props(
+                item, complete_action=complete_action, extra_triggers=skip_triggers
+            )
             entries.append(
                 button(
-                    "Next page",
-                    "content:"
-                    + device_url(secret, "browse.json", parent_id=parent_id, offset=offset + 24),
+                    dname,
+                    "video:resolve:" + target + "&platform={PLATFORM}&player={PLAYER}",
+                    color=ACCENT if idx == 0 else SURFACE,
+                    focus=(idx == 0),
+                    properties=props,
                 )
             )
-        if offset:
-            entries.append(
-                button(
-                    "Previous page",
-                    "content:"
-                    + device_url(
-                        secret, "browse.json", parent_id=parent_id, offset=max(0, offset - 24)
-                    ),
-                )
-            )
-        entries.append(button("Libraries", "content:" + device_url(secret, "home.json")))
-        return content("Library", entries, posters=True)
+        return content(f"Озвучка • {ep_tag}", entries)
 
     @app.get("/msx/device/{secret}/detail.json")
     async def detail(secret: str, item_id: ItemId):
         device = state.get(secret)
         identifier(item_id)
         item = await jellyfin.item(device, item_id)
+        skip_triggers = await fetch_skip_triggers(device, item_id)
 
-        def play_button(label, force=False, subtitle=-1):
+        def play_button(label, force=False, subtitle=-1, source_override=None, **extra):
+            src = source_override or selected
             target = device_url(
                 secret,
                 "play.json",
                 item_id=item_id,
-                media_source_id=identifier(selected.get("Id")),
+                media_source_id=str(src.get("Id") or ""),
                 force=str(force).lower(),
                 subtitle=subtitle,
             )
+            props = make_player_props(item, extra_triggers=skip_triggers)
             return button(
                 label,
                 "video:resolve:" + target + "&platform={PLATFORM}&player={PLAYER}",
                 playerLabel=text(item.get("Name")),
+                properties=props,
+                **extra,
             )
 
-        entries = []
+        page_items = []
+        img_id = item_id
+        if not item.get("ImageTags", {}).get("Primary") and item.get("SeriesId"):
+            img_id = identifier(item.get("SeriesId"))
+        has_poster = bool(
+            item.get("ImageTags", {}).get("Primary") or item.get("SeriesPrimaryImageTag")
+        )
+        if has_poster:
+            page_items.append(
+                {
+                    "type": "space",
+                    "layout": "0,0,4,6",
+                    "color": SURFACE,
+                    "image": device_url(secret, f"image/{img_id}"),
+                    "imageFiller": "height",
+                }
+            )
+        left_x = 4 if has_poster else 0
+        right_w = 8 if has_poster else 12
+        meta_parts = []
+        if item.get("ProductionYear"):
+            meta_parts.append(str(item["ProductionYear"]))
+        if isinstance(item.get("CommunityRating"), (int, float)):
+            meta_parts.append(f"★ {item['CommunityRating']:.1f}")
+        rt = item.get("RunTimeTicks")
+        if isinstance(rt, int) and rt > 0:
+            meta_parts.append(f"{rt // 600_000_000} мин")
+        overview = text(item.get("Overview"), 500)
+        page_items.append(
+            {
+                "type": "space",
+                "layout": f"{left_x},0,{right_w},2",
+                "color": SURFACE,
+                "titleHeader": text(" • ".join(meta_parts) or item.get("Type", ""), 120),
+                "title": text(item.get("Name", "Details"), 120),
+                "titleFooter": overview or "Без описания",
+            }
+        )
         try:
             selected = choose_source(item, settings.max_bitrate, settings.allow_transcoding)
-            progress = resume_ticks(item, selected)
-            for label, choice in (
-                [("Resume from " + position_label(progress), "resume"), ("Start over", "start")]
-                if progress
-                else [("Play original with watch progress (TV unverified)", "start")]
-            ):
-                entries.append(
-                    button(
-                        label,
-                        "content:request:interaction:init@"
-                        + url("/lifecycle.html")
-                        + f"#{secret}/{item_id}/{identifier(selected.get('Id'))}/0/-1/{choice}",
+            half_w = right_w // 2
+            page_items.append(
+                play_button(
+                    "▶ Смотреть",
+                    layout=f"{left_x},2,{half_w},1",
+                    color=ACCENT,
+                    focus=True,
+                )
+            )
+            if settings.allow_transcoding:
+                page_items.append(
+                    play_button(
+                        "HLS транскод",
+                        force=True,
+                        layout=f"{left_x + half_w},2,{right_w - half_w},1",
+                        color=PURPLE,
                     )
                 )
-            if not original_file.enabled(settings):
-                entries.append(play_button("Try original (TV unverified)"))
-            entries.append(
-                button(
-                    MODEL + ": documentation-based candidate",
-                    "info:" + ". ".join(evidence_warnings(selected)),
-                )
-            )
+            all_sources = item.get("MediaSources") or []
+            if len(all_sources) > 1:
+                for idx, src in enumerate(all_sources[:6], start=1):
+                    src_name = text(src.get("Name") or f"Вариант {idx}", 40)
+                    row = 3 + (idx - 1) // 2
+                    col = left_x + ((idx - 1) % 2) * half_w
+                    w = half_w if (idx - 1) % 2 == 0 else (right_w - half_w)
+                    page_items.append(
+                        play_button(
+                            f"v{idx}: {src_name}",
+                            source_override=src,
+                            layout=f"{col},{row},{w},1",
+                            color=SURFACE,
+                        )
+                    )
         except PortalError as error:
-            selected = {}
-            entries.append(
-                button("Outside documented candidate profile", "info:" + text(error.message))
-            )
-            versions = [
-                {
-                    "version": index + 1,
-                    "reasons": compatibility_reasons(source, settings.max_bitrate),
-                }
-                for index, source in enumerate((item.get("MediaSources") or [])[:8])
-            ]
-            explanation = (
-                "; ".join(
-                    f"Version {version['version']}: " + ", ".join(version["reasons"])
-                    for version in versions
-                )
-                or "No media sources returned by Jellyfin"
-            )
-            entries.append(button("Compatibility details", "info:" + text(explanation, 1200)))
-            state.record(
-                device,
-                {
-                    "event": "compatibility_rejection",
-                    "profile": PROFILE_NAME,
-                    "profile_basis": PROFILE_BASIS,
-                    "versions": versions,
-                    "transcoding_allowed": settings.allow_transcoding,
-                    "device_playback_verified": False,
-                },
-            )
-        if settings.allow_transcoding and selected:
-            entries.append(play_button("Force HLS transcode", force=True))
-        if settings.enable_subtitle_resources and selected and not original_file.enabled(settings):
-            entries.append(
+            page_items.append(
                 button(
-                    "Subtitle playback (WebVTT)",
-                    "content:request:interaction:init@"
-                    + url("/subtitle-bridge.html")
-                    + f"#{secret}/{item_id}/{identifier(selected.get('Id'))}",
+                    "Не удалось подобрать поток",
+                    "info:" + text(error.message),
+                    layout=f"{left_x},2,{right_w},1",
+                    color=SURFACE,
+                    focus=True,
                 )
             )
-        subtitles = {}
-        for stream in selected.get("MediaStreams", []):
-            if stream.get("Type") == "Subtitle" and isinstance(stream.get("Index"), int):
-                subtitles[stream["Index"]] = text(
-                    stream.get("DisplayTitle", stream.get("Language", "Subtitle")), 100
-                )
-        entries += [
-            play_button(f"Burn subtitle: {label}", force=True, subtitle=index)
-            for index, label in sorted(subtitles.items())[:8]
-            if settings.allow_transcoding
-        ]
-        overview = text(item.get("Overview"), 1200)
-        entries.append(
-            button(
-                overview or "No synopsis available", "info:" + (overview or "No synopsis available")
-            )
-        )
-        entries.append(
-            button(
-                f"Year: {item.get('ProductionYear', 'unknown')} | "
-                f"Type: {item.get('Type', 'unknown')}",
-                "info:Metadata supplied by Jellyfin.",
-            )
-        )
-        entries.append(button("Diagnostics", "content:" + device_url(secret, "diagnostics.json")))
-        return content(item.get("Name", "Details"), entries)
+        page = content(item.get("Name", "Details"), [])
+        page["type"] = "pages"
+        del page["template"]
+        del page["items"]
+        page["pages"] = [{"items": page_items}]
+        return page
 
     @app.get("/msx/device/{secret}/subtitle-playback.json")
     async def subtitle_player(secret: str, item_id: ItemId, media_source_id: ItemId):
@@ -955,7 +1302,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         item_id: ItemId,
         force: bool = False,
         subtitle: Annotated[int, Query(ge=-1, le=1024)] = -1,
-        media_source_id: ItemId | None = None,
+        media_source_id: SourceId | None = None,
         platform: str = "unknown",
         player: str = "unknown",
     ):
@@ -972,7 +1319,19 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             raise
         decision.update(platform=text(platform, 80), player=text(player, 80))
         state.record(device, decision)
-        return wrapped({"url": stream_url, "label": f"{decision['mode']} / {decision['id']}"})
+        lines = decision.get("display_lines") or [decision["mode"]]
+        if len(lines) >= 2:
+            title_short = text(lines[0], 42)
+            if len(text(lines[0], 90)) > 42:
+                title_short = title_short.rstrip() + "…"
+            player_label = f"{{txt:{ACCENT}:{text(lines[1], 32)}}} • {title_short}"
+        else:
+            player_label = text(lines[0], 60)
+        skip_triggers = await fetch_skip_triggers(device, item_id)
+        payload = {"url": stream_url, "label": player_label}
+        if skip_triggers:
+            payload["properties"] = skip_triggers
+        return wrapped(payload)
 
     @app.get("/msx/device/{secret}/image/{item_id}")
     async def image(secret: str, item_id: str):

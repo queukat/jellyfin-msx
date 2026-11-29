@@ -4,10 +4,11 @@ MSX retains its own fonts, focus outline and grid; these are public API colors,
 not CSS injected into the vendor runtime.
 """
 
-PRODUCT = "Jellyfin MSX"
-SURFACE = "#182632"
-ACCENT = "#b8f16a"
-INK = "#101820"
+PRODUCT = "Jellyfin"
+SURFACE = "#1c1f2b"
+ACCENT = "#00a4dc"
+PURPLE = "#aa5cc3"
+INK = "#101014"
 TEXT = "#f4f7fa"
 
 PAIR_CSS = (

@@ -1,6 +1,6 @@
 import re
 
-from .presentation import ACCENT, PRODUCT, SURFACE
+from .presentation import ACCENT, INK, PRODUCT, PURPLE, SURFACE
 
 
 def text(value, limit=500):
@@ -8,25 +8,39 @@ def text(value, limit=500):
     return re.sub(r"[{}\[\]|<>\x00-\x1f]", " ", str(value or ""))[:limit]
 
 
-def content(headline: str, items: list[dict], posters=False):
+def content(headline: str, items: list[dict], posters=False, episodes=False):
+    if episodes:
+        template = {
+            "type": "teaser",
+            "layout": "0,0,3,2",
+            "color": SURFACE,
+            "imageFiller": "width",
+            "truncation": "title",
+        }
+    elif posters:
+        template = {
+            "type": "separate",
+            "layout": "0,0,2,3",
+            "color": SURFACE,
+            "imageFiller": "width",
+            "truncation": "title",
+        }
+    else:
+        template = {
+            "type": "default",
+            "layout": "0,0,12,1",
+            "centration": "title",
+            "truncation": "title",
+            "color": SURFACE,
+        }
     return {
-        "type": "pages" if posters else "list",
+        "type": "list",
         "headline": text(headline),
-        "extension": f"{{txt:{ACCENT}:{PRODUCT}}}",
+        "extension": f"{{txt:{ACCENT}:Jelly}}{{txt:{PURPLE}:fin}}",
         "cache": False,
         "reuse": False,
         "preload": "none",
-        "template": (
-            {"type": "separate", "layout": "0,0,3,5", "color": SURFACE}
-            if posters
-            else {
-                "type": "default",
-                "layout": "0,0,12,1",
-                "centration": "title",
-                "truncation": "title",
-                "color": SURFACE,
-            }
-        ),
+        "template": template,
         "items": items or [{"title": "No items available", "action": "back"}],
     }
 

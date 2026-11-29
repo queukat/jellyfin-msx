@@ -1,122 +1,89 @@
-# Jellyfin MSX
+# Jellyfin MSX (Vestel / Vewd Edition)
 
-A Jellyfin client for [Media Station X](https://msx.benzac.de/info/).
+A lightweight, self-hosted **Jellyfin** client for **Media Station X (MSX)**, tailored for legacy Smart TVs without a native Jellyfin app (including **Vestel MB211 / Vewd / Opera TV** via Vewd `Web App Tester`).
 
-This fork continues [SerhiyRomanov/jellyfin-msx:master](https://github.com/SerhiyRomanov/jellyfin-msx/tree/master)
-with companion-device sign-in, authenticated library browsing, Jellyfin playback
-negotiation and diagnostics. Use MSX as the TV interface and your existing
-Jellyfin server as the media source.
+Built on top of [alexanderhetzel/jellyfin-msx](https://github.com/alexanderhetzel/jellyfin-msx) (originally derived from [SerhiyRomanov/jellyfin-msx](https://github.com/SerhiyRomanov/jellyfin-msx)).
 
 ## Features
 
-- Pair MSX with your Jellyfin account using a companion browser and a TV code.
-  Passwords are submitted over HTTPS and are not stored by the portal.
-- Browse movies, series, seasons and episodes with posters, metadata and pagination.
-- Request playback through Jellyfin PlaybackInfo and select an eligible stored
-  version consistently across details and playback.
-- Play original files directly from Jellyfin; video does not pass through the
-  portal by default. Original containers are preserved.
-- Inspect redacted diagnostics explaining source selection, policy denials,
-  playback decisions and the reported MSX platform/player.
-- Run a modular Python/FastAPI backend locally or with Docker and Caddy HTTPS.
+- **Jellyfin-style TV interface:**
+  - Left sidebar with **Continue Watching**, **Next Up** (sorted newest first), **Recently Added**, and all Jellyfin libraries.
+  - Vertical-scrolling **6×2** poster grids (no manual pagination buttons) with release-date sorting for libraries and ascending order for seasons/episodes.
+  - Dark Jellyfin color palette (`#00a4dc` / `#aa5cc3` on `#1c1f2b`).
+- **Smart playback for legacy Smart TVs:**
+  - Conservative **Vestel MB211 (Vewd `html5av/plugin`)** codec profile: Direct Play for `MP4 + 8-bit H.264 + AAC/MP3`; automatic H.264/AAC HLS transcoding for `MKV`, `HEVC` (including 10-bit `Main 10`), `AC3/EAC3/DTS`, and unsupported streams.
+  - **Direct HLS passthrough** for local HTTP `.strm` HLS streams (zero `ffmpeg` overhead when the source is already HLS).
+  - Configurable transcoding bitrate cap (`MSX_MAX_BITRATE`) and 6-segment HLS buffering for smooth playback.
+- **Episode & multi-version workflow:**
+  - Browse episodes first; if an episode has multiple versions/dubs (`MediaSources`), pick the dub directly and automatically advance to the next episode in the same dub (`trigger:complete`).
+  - Pressing **Back** stops playback immediately (`trigger:back: player:stop`).
+  - Clean single-line player header (`S01E02 • Dub • Series Title`).
+- **Quality-of-life features:**
+  - **Persistent local TV session** (`MSX_LOCAL_SESSION_FILE`): pair once via companion browser/QR code — no repeated 8-hour code prompts across restarts.
+  - **Playback speed controls** enabled in the extended MSX player bar (when supported by the TV's media engine).
+  - **Resume support** via MSX `resume:key` and Jellyfin saved playback position (`PlaybackPositionTicks`).
+  - **Intro & Outro auto-skip** powered by Jellyfin `/MediaSegments/{item_id}`.
 
-Transcoding is disabled by default. Optional HLS/burn-in negotiation is available
-only for explicitly permitted hosts and remains unverified on physical TVs.
-The tested Ultra.cc deployment is strictly Direct Play only.
+## Quick Start
 
-## Development status and compatibility
+Requires **Python 3.12+** and **[uv](https://docs.astral.sh/uv/)**.
 
-This is a development prototype. Official MSX web playback against a real
-Jellyfin server has passed video startup, pause/resume, forward/backward seeking,
-Stop and replay. Physical-TV acceptance and production readiness remain open.
+```bash
+git clone https://github.com/queukat/jellyfin-msx.git
+cd jellyfin-msx
+uv sync --frozen
+```
 
-| Environment | Current evidence |
-| --- | --- |
-| Official MSX web 0.1.167 on macOS | Browsing, posters and 720p MKV/H.264 video playback/control passed; audible audio not independently confirmed |
-| Philips 32PHS6605/12, SAPHI | Documentation-based candidate profile; physical MSX playback, audio and remote verification pending |
-| Other MSX devices/platforms | Not yet verified; do not infer compatibility from the browser or another TV |
+### Run on your LAN (HTTP)
 
-See the [compatibility list](docs/compatibility.md) and
-[actual test results](docs/msx-test-results.md). The current implementation uses
-one candidate profile with a conservative **1920x1080 admission limit**;
-4K playback/downscaling is excluded. This is a current policy boundary, not a
-promise about every MSX device or a proven silicon decoder maximum.
+Replace `<PC_LAN_IP>` with the local IP address of the machine running Jellyfin and this portal:
 
-Persistent device pairing, QR/staged activation, playback progress/resume and
-native track/subtitle switching are tracked in
-[GitHub Issues](https://github.com/alexanderhetzel/jellyfin-msx/issues).
-
-## Run locally
-
-Requires Python >=3.12 and [uv](https://docs.astral.sh/uv/).
-
-```sh
-uv sync --frozen --extra dev
-export MSX_PUBLIC_URL=http://localhost:8090
-export JELLYFIN_URL=https://your-jellyfin.example.com
+**Linux / macOS:**
+```bash
+export MSX_PUBLIC_URL=http://<PC_LAN_IP>:8090
+export JELLYFIN_URL=http://<PC_LAN_IP>:8096
 export MSX_ALLOW_HTTP=true
-uv run uvicorn jellyfin_msx.app:create_app --factory --host 127.0.0.1 --port 8090 --workers 1 --no-access-log --no-proxy-headers
+export MSX_ALLOW_TRANSCODING=true
+export MSX_MAX_BITRATE=4000000
+export MSX_LOCAL_SESSION_FILE="$PWD/.local_session.json"
+
+uv run uvicorn jellyfin_msx.app:create_app --factory --host 0.0.0.0 --port 8090 --workers 1 --no-proxy-headers
 ```
 
-This is an explicit loopback HTTP development mode. The hosted HTTPS MSX runtime
-requires an HTTPS portal; use the [MSX test lab](docs/msx-testing.md) for that flow.
-`localhost` on a TV refers to the TV itself, so real-device use requires a
-TV-reachable portal with trusted HTTPS.
+**Windows (PowerShell):**
+```powershell
+$env:MSX_PUBLIC_URL = "http://<PC_LAN_IP>:8090"
+$env:JELLYFIN_URL = "http://<PC_LAN_IP>:8096"
+$env:MSX_ALLOW_HTTP = "true"
+$env:MSX_ALLOW_TRANSCODING = "true"
+$env:MSX_MAX_BITRATE = "4000000"
+$env:MSX_LOCAL_SESSION_FILE = "$PWD\.local_session.json"
 
-## Docker and HTTPS
-
-```sh
-cp .env.example .env
-# Configure your domains and Jellyfin URL in .env; never commit live values.
-docker compose up --build -d
+uv run uvicorn jellyfin_msx.app:create_app --factory --host 0.0.0.0 --port 8090 --workers 1 --no-proxy-headers
 ```
 
-Caddy obtains a certificate when DNS and ports 80/443 are correctly configured.
-Run one portal process/worker while sessions are RAM-only. The TV must also reach
-Jellyfin directly over HTTPS. See [deployment and security](docs/deployment.md).
+Make sure your firewall allows inbound LAN traffic on ports **8090** (MSX portal) and **8096** (Jellyfin).
 
-## Set up Media Station X
+## TV Setup (Media Station X / Vewd)
 
-1. In MSX, open **Settings → Start Parameter → Setup**.
-2. Enter only the portal **hostname or IP with optional port**. Use the lock for
-   HTTPS. MSX adds `/msx/start.json`; do not enter `https://` or a path here.
-3. Open the displayed companion page, enter the TV code and sign in to Jellyfin.
-4. Select **Continue after pairing** in MSX, browse and choose **Try original**.
-5. Use **Diagnostics** for troubleshooting and **Disconnect TV** to sign out.
+1. Open **Media Station X** on your TV.
+   - On **Vestel / Vewd** TVs where MSX is not listed in the regional store, open **Web App Tester** in Vewd App Store and launch `http://msx.benzac.de/vewd.html`.
+2. Go to **Settings → Start Parameter → Setup**.
+3. Enter `<PC_LAN_IP>:8090` (without `http://`, and with the HTTPS lock disabled for local HTTP).
+4. Open `http://<PC_LAN_IP>:8090/pair` on your phone or PC, enter the displayed TV code, and sign in to Jellyfin.
+5. Select **Continue after pairing** on the TV. With `MSX_LOCAL_SESSION_FILE` set, future launches go straight into the Jellyfin sidebar without asking for a code again.
 
-Current sessions expire after eight hours and do not survive a backend restart.
-Reloading the pairing start page creates a new pairing. Remembered devices are
-planned, not implemented; see the Project.
+## Configuration
 
-## Development
+| Environment Variable | Default | Description |
+| :--- | :--- | :--- |
+| `MSX_PUBLIC_URL` | *(required)* | Origin reachable by the TV (e.g. `http://192.168.1.10:8090`) |
+| `JELLYFIN_URL` | *(required)* | Jellyfin server URL reachable by both portal and TV |
+| `MSX_ALLOW_HTTP` | `false` | Allow plain `http://` for local LAN deployments |
+| `MSX_ALLOW_TRANSCODING` | `false` | Enable HLS transcoding and `.strm` playback |
+| `MSX_MAX_BITRATE` | *(unset)* | Optional max transcoding bitrate in bps (e.g. `4000000`) |
+| `MSX_LOCAL_SESSION_FILE` | *(unset)* | Path to persist the paired TV session locally |
 
-Work lives in [repository Issues](https://github.com/alexanderhetzel/jellyfin-msx/issues)
-and the [Jellyfin MSX Project](https://github.com/users/alexanderhetzel/projects/5).
-Read [CONTRIBUTING](CONTRIBUTING.md), [development workflow](docs/development.md)
-and [AGENTS.md](AGENTS.md) before making changes.
+## License & Provenance
 
-```sh
-uv run pytest
-uv run ruff check .
-uv run ruff format --check .
-uv build --wheel
-```
-
-Automated tests use mocked Jellyfin data. Browser and physical-device evidence
-are recorded separately; a test count is not a TV playback certificate.
-
-Further documentation: [architecture](docs/architecture.md),
-[research](docs/research.md), [verification status](docs/status.md),
-[physical-device checklist](docs/device-test-checklist.md).
-
-## License and provenance
-
-The independently authored current implementation is **MIT licensed**. The
-original upstream `master` and inherited history retain their original licensing
-status and are excluded from our MIT grant. Upstream did not include a source
-license at the inspected revision; its application code/assets were not copied
-into the current implementation. See [LICENSE](LICENSE) and [NOTICE](NOTICE.md).
-
-MSX is a separately licensed runtime accessed through its public API. This
-repository does not distribute it and is not affiliated with Jellyfin, Benzac,
-Philips or TP Vision.
+Based on [alexanderhetzel/jellyfin-msx](https://github.com/alexanderhetzel/jellyfin-msx) (MIT licensed) and [SerhiyRomanov/jellyfin-msx](https://github.com/SerhiyRomanov/jellyfin-msx). See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).

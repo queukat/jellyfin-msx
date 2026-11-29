@@ -1,8 +1,11 @@
 import hashlib
+import json
+import os
 import re
 import secrets
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from .authorization import AuthorizationStore
 from .config import Settings
@@ -38,6 +41,49 @@ class State:
         self.authorizations = (
             AuthorizationStore(settings, wall_clock) if settings.authorization_db else None
         )
+        session_path = os.getenv("MSX_LOCAL_SESSION_FILE", "").strip()
+        self.local_session_path = Path(session_path) if session_path else None
+        self._load_local_session()
+
+    def _load_local_session(self):
+        if not self.local_session_path or not self.local_session_path.exists():
+            return
+        try:
+            data = json.loads(self.local_session_path.read_text(encoding="utf-8"))
+            if data.get("user_id") and data.get("token"):
+                dev = Device(
+                    expires=float("inf"),
+                    device_id=data.get("device_id") or secrets.token_hex(16),
+                    user_id=data["user_id"],
+                    token=data["token"],
+                )
+                self.devices[digest("local-tv")] = dev
+        except Exception:
+            pass
+
+    def _save_local_session(self, device: Device):
+        if not self.local_session_path or not device.user_id or not device.token:
+            return
+        self.devices[digest("local-tv")] = Device(
+            expires=float("inf"),
+            device_id=device.device_id,
+            user_id=device.user_id,
+            token=device.token,
+        )
+        self.local_session_path.write_text(
+            json.dumps(
+                {
+                    "user_id": device.user_id,
+                    "token": device.token,
+                    "device_id": device.device_id,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def has_local_session(self) -> bool:
+        dev = self.devices.get(digest("local-tv"))
+        return bool(dev and dev.token and dev.user_id)
 
     def prune(self):
         now = self.clock()
@@ -73,6 +119,8 @@ class State:
     def get(self, secret: str, authenticated=True) -> Device:
         self.prune()
         device = self.devices.get(digest(secret))
+        if (device is None or (authenticated and not device.token)) and self.has_local_session():
+            return self.devices[digest("local-tv")]
         if device is None or (authenticated and not device.token):
             raise PortalError(401, "Session missing or expired. Reopen the MSX start page to pair.")
         if device.authorization_generation is not None:
@@ -134,7 +182,8 @@ class State:
         if device.expires <= self.clock() or not any(v is device for v in self.devices.values()):
             raise PortalError(400, "Pairing expired. Create a new code on the TV.")
         device.user_id, device.token, device.code = user, token, None
-        device.expires = self.clock() + self.settings.session_ttl
+        device.expires = float("inf") if self.local_session_path else (self.clock() + self.settings.session_ttl)
+        self._save_local_session(device)
 
     def remove(self, secret: str):
         device = self.devices.get(digest(secret))

@@ -4,6 +4,7 @@ __pycache__/
 .ruff_cache/
 .env*
 !.env.example
+.local_session.json
 *.pem
 *.key
 *.p12

@@ -1032,7 +1032,41 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             device,
             params={"Limit": 24, "MediaTypes": "Video", "Fields": "Overview,MediaSources"},
         )
-        entries = make_item_cards(secret, result.get("Items", []))
+        entries = []
+        for item in result.get("Items", []):
+            item_id = identifier(item.get("Id"))
+            if item.get("Type") == "Episode":
+                sources = item.get("MediaSources") or []
+                s = item.get("ParentIndexNumber")
+                e = item.get("IndexNumber")
+                ep_tag = f"S{s:02d}E{e:02d}" if isinstance(s, int) and isinstance(e, int) else ""
+                series_name = item.get("SeriesName") or item.get("Name", "Episode")
+                footer = f"{ep_tag} • {len(sources)} озв." if (len(sources) > 1 and ep_tag) else (ep_tag or item.get("Name", ""))
+                season_id = item.get("SeasonId") or item.get("ParentId")
+                if len(sources) > 1:
+                    params = {"item_id": item_id}
+                    if season_id:
+                        params["parent_id"] = identifier(season_id)
+                    action = "content:" + device_url(secret, "dubs.json", **params)
+                elif season_id:
+                    action = "playlist:" + device_url(
+                        secret,
+                        "playlist.json",
+                        parent_id=identifier(season_id),
+                        dub="",
+                        start_id=item_id,
+                    )
+                else:
+                    action = "content:" + device_url(secret, "detail.json", item_id=item_id)
+                entry = button(series_name, action, titleFooter=text(footer, 80))
+                img_id = item_id
+                if not item.get("ImageTags", {}).get("Primary") and item.get("SeriesId"):
+                    img_id = identifier(item.get("SeriesId"))
+                if item.get("ImageTags", {}).get("Primary") or item.get("SeriesPrimaryImageTag"):
+                    entry["image"] = device_url(secret, f"image/{img_id}")
+                entries.append(entry)
+            else:
+                entries.extend(make_item_cards(secret, [item]))
         if not entries:
             entries = [button("Пока пусто", "info:Начните смотреть любой фильм или серию.")]
         return content("Продолжить просмотр", entries, posters=True)
@@ -1075,16 +1109,30 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                     titleFooter=text(footer, 80),
                 )
             else:
-                play_params = {"item_id": item_id, "force": "false", "subtitle": -1}
-                if sources and sources[0].get("Id"):
-                    play_params["media_source_id"] = str(sources[0]["Id"])
-                target = device_url(secret, "play.json", **play_params)
-                entry = button(
-                    series_name,
-                    "video:resolve:" + target + "&platform={PLATFORM}&player={PLAYER}",
-                    titleFooter=text(footer, 80),
-                    properties=make_player_props(secret, item),
-                )
+                if season_id:
+                    entry = button(
+                        series_name,
+                        "playlist:"
+                        + device_url(
+                            secret,
+                            "playlist.json",
+                            parent_id=identifier(season_id),
+                            dub="",
+                            start_id=item_id,
+                        ),
+                        titleFooter=text(footer, 80),
+                    )
+                else:
+                    play_params = {"item_id": item_id, "force": "false", "subtitle": -1}
+                    if sources and sources[0].get("Id"):
+                        play_params["media_source_id"] = str(sources[0]["Id"])
+                    target = device_url(secret, "play.json", **play_params)
+                    entry = button(
+                        series_name,
+                        "video:resolve:" + target + "&platform={PLATFORM}&player={PLAYER}",
+                        titleFooter=text(footer, 80),
+                        properties=make_player_props(secret, item),
+                    )
             img_id = item_id
             if not item.get("ImageTags", {}).get("Primary") and item.get("SeriesId"):
                 img_id = identifier(item.get("SeriesId"))
@@ -1247,7 +1295,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
     async def episode_playlist(
         secret: str,
         parent_id: ItemId,
-        dub: str,
+        dub: str = "",
         start_id: ItemId | None = None,
     ):
         device = state.get(secret)
@@ -1277,10 +1325,14 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             eps = eps[start_idx:]
         matched: list[tuple[dict, str]] = []
         for ep in eps:
-            src = next(
-                (s for s in (ep.get("MediaSources") or []) if str(s.get("Name") or "").strip() == dub),
-                None,
-            )
+            srcs = ep.get("MediaSources") or []
+            if dub:
+                src = next(
+                    (s for s in srcs if str(s.get("Name") or "").strip() == dub),
+                    None,
+                )
+            else:
+                src = srcs[0] if srcs else None
             if src and src.get("Id"):
                 matched.append((ep, str(src["Id"])))
         playlist_items = []

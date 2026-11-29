@@ -689,24 +689,64 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             activation_png(url("/pair", activation=device.activation)), media_type="image/png"
         )
 
-    async def fetch_skip_triggers(device, item_id: str) -> dict[str, str]:
-        triggers: dict[str, str] = {}
+    async def fetch_skip_props(secret: str, device, item_id: str) -> dict[str, str]:
         try:
             data = await jellyfin.json("GET", f"/MediaSegments/{item_id}", device)
-            for seg in data.get("Items") or []:
-                seg_type = str(seg.get("Type") or "")
-                if seg_type not in {"Intro", "Outro"}:
-                    continue
-                st = seg.get("StartTicks")
-                en = seg.get("EndTicks")
-                if isinstance(st, int) and isinstance(en, int):
-                    start_s = max(1, st // 10_000_000)
-                    end_s = en // 10_000_000
-                    if end_s > start_s + 3:
-                        triggers[f"trigger:{start_s}"] = f"player:seek:{end_s}"
+            segs = [
+                seg
+                for seg in (data.get("Items") or [])
+                if str(seg.get("Type") or "") in {"Intro", "Outro"}
+                and isinstance(seg.get("StartTicks"), int)
+                and isinstance(seg.get("EndTicks"), int)
+                and seg["EndTicks"] > seg["StartTicks"] + 3 * 10_000_000
+            ]
+            if segs:
+                return {
+                    "button:content:icon": "fast-forward",
+                    "button:content:action": "panel:"
+                    + device_url(secret, "skip.json", item_id=item_id),
+                }
         except Exception:
             pass
-        return triggers
+        return {}
+
+    @app.get("/msx/device/{secret}/skip.json")
+    async def skip_panel(secret: str, item_id: ItemId):
+        device = state.get(secret)
+        identifier(item_id)
+        data = await jellyfin.json("GET", f"/MediaSegments/{item_id}", device)
+        labels = {"Intro": "Пропустить интро", "Outro": "Пропустить аутро"}
+        items = []
+        for seg in data.get("Items") or []:
+            seg_type = str(seg.get("Type") or "")
+            if seg_type not in labels:
+                continue
+            st = seg.get("StartTicks")
+            en = seg.get("EndTicks")
+            if isinstance(st, int) and isinstance(en, int) and en > st + 3 * 10_000_000:
+                end_s = en // 10_000_000
+                start_lbl = position_label(st)
+                end_lbl = position_label(en)
+                items.append(
+                    button(
+                        f"{labels[seg_type]} ({start_lbl} → {end_lbl})",
+                        f"player:seek:{end_s}",
+                        color=ACCENT if seg_type == "Intro" else PURPLE,
+                        focus=(len(items) == 0),
+                    )
+                )
+        items.append(button("Отмена", "back", color=SURFACE))
+        return {
+            "type": "list",
+            "headline": "Пропуск сегментов",
+            "template": {
+                "type": "default",
+                "layout": "0,0,8,1",
+                "centration": "title",
+                "color": SURFACE,
+            },
+            "items": items,
+        }
 
     def make_player_props(
         item: dict,
@@ -1042,7 +1082,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         device = state.get(secret)
         identifier(item_id)
         item = await jellyfin.item(device, item_id)
-        skip_triggers = await fetch_skip_triggers(device, item_id)
+        skip_triggers = await fetch_skip_props(secret, device, item_id)
         sources = item.get("MediaSources") or []
         next_by_dub: dict[str, tuple[str, str]] = {}
         if parent_id:
@@ -1118,7 +1158,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         device = state.get(secret)
         identifier(item_id)
         item = await jellyfin.item(device, item_id)
-        skip_triggers = await fetch_skip_triggers(device, item_id)
+        skip_triggers = await fetch_skip_props(secret, device, item_id)
 
         def play_button(label, force=False, subtitle=-1, source_override=None, **extra):
             src = source_override or selected
@@ -1327,7 +1367,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             player_label = f"{{txt:{ACCENT}:{text(lines[1], 32)}}} • {title_short}"
         else:
             player_label = text(lines[0], 60)
-        skip_triggers = await fetch_skip_triggers(device, item_id)
+        skip_triggers = await fetch_skip_props(secret, device, item_id)
         payload = {"url": stream_url, "label": player_label}
         if skip_triggers:
             payload["properties"] = skip_triggers

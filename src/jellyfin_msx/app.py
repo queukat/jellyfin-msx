@@ -825,11 +825,12 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 ticks = sec * 10_000_000
                 await jellyfin.fetch(
                     "POST",
-                    "/Sessions/Playing/Stopped",
+                    "/Sessions/Playing/Progress",
                     device,
                     json={
                         "ItemId": item_id,
                         "PositionTicks": ticks,
+                        "IsPaused": False,
                     },
                 )
         except Exception:

@@ -759,7 +759,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             "control:type": "extended",
             "button:speed:enable": "true",
             "button:speed:display": "true",
-            "trigger:back": "player:stop",
+            "trigger:back": "player:eject",
             "trigger:complete": complete_action,
         }
         if item_id:

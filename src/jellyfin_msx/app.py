@@ -89,7 +89,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
-        allow_methods=["GET", "OPTIONS"],
+        allow_methods=["GET", "POST", "OPTIONS"],
         allow_credentials=False,
     )
 
@@ -759,7 +759,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             "items": items,
         }
 
-    @app.get("/msx/device/{secret}/progress.json")
+    @app.api_route("/msx/device/{secret}/progress.json", methods=["GET", "POST"])
     async def report_progress(
         secret: str,
         item_id: ItemId,

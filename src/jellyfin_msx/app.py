@@ -1173,47 +1173,89 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             entries.append(button("No items available", "info:This folder has no available items."))
         return content("Библиотека", entries, posters=True)
 
+    @app.get("/msx/device/{secret}/playlist.json")
+    async def episode_playlist(
+        secret: str,
+        parent_id: ItemId,
+        dub: str,
+        start_id: ItemId | None = None,
+    ):
+        device = state.get(secret)
+        identifier(parent_id)
+        season = await jellyfin.json(
+            "GET",
+            f"/Users/{device.user_id}/Items",
+            device,
+            params={
+                "ParentId": parent_id,
+                "Limit": 100,
+                "SortBy": "ParentIndexNumber,IndexNumber,SortName",
+                "SortOrder": "Ascending",
+                "Fields": "Overview,MediaSources",
+            },
+        )
+        eps = sorted(
+            season.get("Items", []),
+            key=lambda i: (
+                i.get("ParentIndexNumber") if isinstance(i.get("ParentIndexNumber"), int) else 9999,
+                i.get("IndexNumber") if isinstance(i.get("IndexNumber"), int) else 9999,
+                str(i.get("Name") or "").lower(),
+            ),
+        )
+        if start_id:
+            start_idx = next((i for i, e in enumerate(eps) if e.get("Id") == start_id), 0)
+            eps = eps[start_idx:]
+        matched: list[tuple[dict, str]] = []
+        for ep in eps:
+            src = next(
+                (s for s in (ep.get("MediaSources") or []) if str(s.get("Name") or "").strip() == dub),
+                None,
+            )
+            if src and src.get("Id"):
+                matched.append((ep, str(src["Id"])))
+        playlist_items = []
+        for idx, (ep, src_id) in enumerate(matched):
+            ep_id = identifier(ep.get("Id"))
+            nxt_id, nxt_src = (
+                (identifier(matched[idx + 1][0].get("Id")), matched[idx + 1][1])
+                if idx + 1 < len(matched)
+                else (None, None)
+            )
+            play_params = {
+                "item_id": ep_id,
+                "media_source_id": src_id,
+                "force": "false",
+                "subtitle": -1,
+            }
+            if nxt_id:
+                play_params["next_item_id"] = nxt_id
+            if nxt_src:
+                play_params["next_source_id"] = nxt_src
+            target = device_url(secret, "play.json", **play_params)
+            s = ep.get("ParentIndexNumber")
+            e = ep.get("IndexNumber")
+            ep_tag = f"S{s:02d}E{e:02d}" if isinstance(s, int) and isinstance(e, int) else ep.get("Name", "")
+            label = f"{ep_tag} • {dub}" if ep_tag else dub
+            playlist_items.append(
+                button(
+                    label,
+                    "video:resolve:" + target + "&platform={PLATFORM}&player={PLAYER}",
+                    playerLabel=text(label, 120),
+                    properties=make_player_props(
+                        secret,
+                        ep,
+                        complete_action="player:auto:next" if nxt_id else "player:stop",
+                    ),
+                )
+            )
+        return {"name": text(dub, 60), "items": playlist_items}
+
     @app.get("/msx/device/{secret}/dubs.json")
     async def episode_dubs(secret: str, item_id: ItemId, parent_id: ItemId | None = None):
         device = state.get(secret)
         identifier(item_id)
         item = await jellyfin.item(device, item_id)
-        skip_triggers = await fetch_skip_props(secret, device, item_id)
         sources = item.get("MediaSources") or []
-        next_by_dub: dict[str, tuple[str, str]] = {}
-        prev_by_dub: dict[str, tuple[str, str]] = {}
-        if parent_id:
-            try:
-                season = await jellyfin.json(
-                    "GET",
-                    f"/Users/{device.user_id}/Items",
-                    device,
-                    params={
-                        "ParentId": parent_id,
-                        "Limit": 100,
-                        "SortBy": "ParentIndexNumber,IndexNumber,SortName",
-                        "SortOrder": "Ascending",
-                        "Fields": "MediaSources",
-                    },
-                )
-                eps = season.get("Items", [])
-                cur_idx = next((i for i, e in enumerate(eps) if e.get("Id") == item_id), -1)
-                if 0 <= cur_idx < len(eps) - 1:
-                    nxt = eps[cur_idx + 1]
-                    nxt_id = identifier(nxt.get("Id"))
-                    for ns in nxt.get("MediaSources") or []:
-                        nname = str(ns.get("Name") or "").strip()
-                        if nname and ns.get("Id"):
-                            next_by_dub[nname] = (nxt_id, str(ns["Id"]))
-                if cur_idx > 0:
-                    prv = eps[cur_idx - 1]
-                    prv_id = identifier(prv.get("Id"))
-                    for ps in prv.get("MediaSources") or []:
-                        pname = str(ps.get("Name") or "").strip()
-                        if pname and ps.get("Id"):
-                            prev_by_dub[pname] = (prv_id, str(ps["Id"]))
-            except Exception:
-                pass
         s = item.get("ParentIndexNumber")
         e = item.get("IndexNumber")
         ep_tag = f"S{s:02d}E{e:02d}" if isinstance(s, int) and isinstance(e, int) else item.get("Name", "")
@@ -1221,63 +1263,37 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         for idx, src in enumerate(sources):
             dname = str(src.get("Name") or f"Вариант {idx + 1}").strip()
             src_id = str(src.get("Id") or "")
-            target = device_url(
-                secret,
-                "play.json",
-                item_id=item_id,
-                media_source_id=src_id,
-                force="false",
-                subtitle=-1,
-            )
-            complete_action = "player:stop"
-            nxt_id, nxt_src = next_by_dub.get(dname, (None, None))
-            nav_props = await fetch_skip_props(
-                secret, device, item_id, next_item_id=nxt_id, next_source_id=nxt_src
-            )
-            if nxt_id and nxt_src:
-                nxt_target = device_url(
+            if parent_id:
+                action = "playlist:" + device_url(
+                    secret, "playlist.json", parent_id=parent_id, dub=dname, start_id=item_id
+                )
+                entries.append(
+                    button(
+                        dname,
+                        action,
+                        color=ACCENT if idx == 0 else SURFACE,
+                        focus=(idx == 0),
+                    )
+                )
+            else:
+                target = device_url(
                     secret,
                     "play.json",
-                    item_id=nxt_id,
-                    media_source_id=nxt_src,
+                    item_id=item_id,
+                    media_source_id=src_id,
                     force="false",
                     subtitle=-1,
                 )
-                complete_action = (
-                    "video:resolve:" + nxt_target + "&platform={PLATFORM}&player={PLAYER}"
+                skip_props = await fetch_skip_props(secret, device, item_id)
+                entries.append(
+                    button(
+                        dname,
+                        "video:resolve:" + target + "&platform={PLATFORM}&player={PLAYER}",
+                        color=ACCENT if idx == 0 else SURFACE,
+                        focus=(idx == 0),
+                        properties=make_player_props(secret, item, extra_triggers=skip_props),
+                    )
                 )
-                nav_props["button:next:enable"] = "true"
-                nav_props["button:next:action"] = complete_action
-            else:
-                nav_props["button:next:enable"] = "false"
-            if dname in prev_by_dub:
-                prv_id, prv_src = prev_by_dub[dname]
-                prv_target = device_url(
-                    secret,
-                    "play.json",
-                    item_id=prv_id,
-                    media_source_id=prv_src,
-                    force="false",
-                    subtitle=-1,
-                )
-                nav_props["button:prev:enable"] = "true"
-                nav_props["button:prev:action"] = (
-                    "video:resolve:" + prv_target + "&platform={PLATFORM}&player={PLAYER}"
-                )
-            else:
-                nav_props["button:prev:enable"] = "false"
-            props = make_player_props(
-                secret, item, complete_action=complete_action, extra_triggers=nav_props
-            )
-            entries.append(
-                button(
-                    dname,
-                    "video:resolve:" + target + "&platform={PLATFORM}&player={PLAYER}",
-                    color=ACCENT if idx == 0 else SURFACE,
-                    focus=(idx == 0),
-                    properties=props,
-                )
-            )
         return content(f"Озвучка • {ep_tag}", entries)
 
     @app.get("/msx/device/{secret}/detail.json")
@@ -1470,6 +1486,8 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         force: bool = False,
         subtitle: Annotated[int, Query(ge=-1, le=1024)] = -1,
         media_source_id: SourceId | None = None,
+        next_item_id: ItemId | None = None,
+        next_source_id: SourceId | None = None,
         platform: str = "unknown",
         player: str = "unknown",
     ):
@@ -1494,7 +1512,13 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             player_label = f"{{txt:{ACCENT}:{text(lines[1], 32)}}} • {title_short}"
         else:
             player_label = text(lines[0], 60)
-        skip_triggers = await fetch_skip_props(secret, device, item_id)
+        skip_triggers = await fetch_skip_props(
+            secret,
+            device,
+            item_id,
+            next_item_id=next_item_id,
+            next_source_id=next_source_id,
+        )
         try:
             await jellyfin.fetch(
                 "POST",

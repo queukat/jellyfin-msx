@@ -757,29 +757,42 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 start_lbl = position_label(st)
                 end_lbl = position_label(en)
                 near_end = isinstance(dur_ticks, int) and dur_ticks > 0 and (dur_ticks - en) <= 20 * 10_000_000
-                if seg_type == "Outro" and (near_end or not isinstance(dur_ticks, int)) and next_item_id:
-                    nxt_params = {"item_id": next_item_id, "force": "false", "subtitle": -1}
-                    if next_source_id:
-                        nxt_params["media_source_id"] = next_source_id
-                    nxt_target = device_url(secret, "play.json", **nxt_params)
-                    skip_action = (
-                        f"[close:skip-prompt|video:resolve:{nxt_target}&platform={{PLATFORM}}&player={{PLAYER}}]"
+                if seg_type == "Outro" and next_item_id:
+                    items.append(
+                        button(
+                            f"⏭ Следующая серия ({start_lbl})",
+                            "[close:skip-prompt|player:auto:next]",
+                            color=ACCENT,
+                            focus=(len(items) == 0),
+                        )
                     )
-                    btn_title = f"⏭ Следующая серия ({start_lbl})"
+                    if isinstance(dur_ticks, int) and dur_ticks > 0 and (dur_ticks - en) > 20 * 10_000_000:
+                        items.append(
+                            button(
+                                f"⏩ Пропустить аутро  ({start_lbl} → {end_lbl})",
+                                f"[close:skip-prompt|player:seek:{end_s}]",
+                                color=PURPLE,
+                                focus=False,
+                            )
+                        )
                 elif seg_type == "Outro" and near_end:
-                    skip_action = "[close:skip-prompt|player:eject]"
-                    btn_title = f"⏹ Завершить серию ({start_lbl})"
-                else:
-                    skip_action = f"[close:skip-prompt|player:seek:{end_s}]"
-                    btn_title = f"{labels[seg_type]}  ({start_lbl} → {end_lbl})"
-                items.append(
-                    button(
-                        btn_title,
-                        skip_action,
-                        color=ACCENT if seg_type == "Intro" else PURPLE,
-                        focus=(len(items) == 0),
+                    items.append(
+                        button(
+                            f"⏹ Завершить серию ({start_lbl})",
+                            "[close:skip-prompt|player:eject]",
+                            color=PURPLE,
+                            focus=(len(items) == 0),
+                        )
                     )
-                )
+                else:
+                    items.append(
+                        button(
+                            f"{labels[seg_type]}  ({start_lbl} → {end_lbl})",
+                            f"[close:skip-prompt|player:seek:{end_s}]",
+                            color=ACCENT if seg_type == "Intro" else PURPLE,
+                            focus=(len(items) == 0),
+                        )
+                    )
         items.append(button("Смотреть дальше", "close:skip-prompt", color=SURFACE))
         return {
             "type": "list",
@@ -1125,7 +1138,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             )
         if all_episodes:
             entries = []
-            for item in raw_items:
+            for idx_ep, item in enumerate(raw_items):
                 item_id = identifier(item.get("Id"))
                 sources = item.get("MediaSources") or []
                 s = item.get("ParentIndexNumber")
@@ -1154,6 +1167,12 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                     }
                     if sources and sources[0].get("Id"):
                         play_params["media_source_id"] = str(sources[0]["Id"])
+                    if idx_ep + 1 < len(raw_items):
+                        nxt_ep = raw_items[idx_ep + 1]
+                        play_params["next_item_id"] = identifier(nxt_ep.get("Id"))
+                        nxt_srcs = nxt_ep.get("MediaSources") or []
+                        if nxt_srcs and nxt_srcs[0].get("Id"):
+                            play_params["next_source_id"] = str(nxt_srcs[0]["Id"])
                     target = device_url(secret, "play.json", **play_params)
                     entry = button(
                         label,

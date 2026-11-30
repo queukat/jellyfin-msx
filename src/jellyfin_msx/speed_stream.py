@@ -24,6 +24,56 @@ class SpeedStreamer:
         self._job_id: str | None = None
         self._job_dir: Path | None = None
         self._duration: float = 0.0
+        self._tail_ts: bytes | None = None
+
+    def _get_tail_ts(self) -> bytes:
+        """Tiny valid 0.04s silent black MPEG-TS so synthetic VOD tail segments never 404."""
+        if self._tail_ts is not None:
+            return self._tail_ts
+        try:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            res = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=16x16:r=25:d=0.04",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=r=44100:cl=stereo",
+                    "-t",
+                    "0.04",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "64k",
+                    "-f",
+                    "mpegts",
+                    "pipe:1",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                creationflags=creationflags,
+            )
+            if res.returncode == 0 and res.stdout:
+                self._tail_ts = res.stdout
+                return self._tail_ts
+        except Exception:
+            pass
+        self._tail_ts = b""
+        return self._tail_ts
 
     def _load_speed(self) -> float:
         try:
@@ -84,6 +134,17 @@ class SpeedStreamer:
             "error",
             "-y",
         ]
+        if source_url.startswith(("http://", "https://")):
+            cmd += [
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_delay_max",
+                "5",
+                "-rw_timeout",
+                "15000000",
+            ]
         if start_sec >= 15:
             cmd += ["-ss", str(start_sec)]
         cmd += [
@@ -110,9 +171,9 @@ class SpeedStreamer:
             "-sc_threshold",
             "0",
             "-maxrate",
-            "4000k",
+            "3200k",
             "-bufsize",
-            "8000k",
+            "4800k",
             "-c:a",
             "aac",
             "-b:a",
@@ -217,6 +278,12 @@ class SpeedStreamer:
             if target.exists() and (next_seg.exists() or proc_done):
                 return target.read_bytes()
             if proc_done:
-                return target.read_bytes() if target.exists() else None
+                if target.exists():
+                    return target.read_bytes()
+                if idx > 0 and (self._job_dir / "seg_0000.ts").exists():
+                    tail = self._get_tail_ts()
+                    if tail:
+                        return tail
+                return None
             await asyncio.sleep(0.15)
         return target.read_bytes() if target.exists() else None

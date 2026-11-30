@@ -915,11 +915,10 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
     def pick_poster_id(item: dict) -> str | None:
         item_id = identifier(item.get("Id"))
         if item.get("Type") == "Episode" and item.get("SeriesId"):
-            if item.get("SeriesPrimaryImageTag") or not item.get("ImageTags", {}).get("Primary"):
-                return identifier(item.get("SeriesId"))
+            return identifier(item.get("SeriesId"))
         if item.get("ImageTags", {}).get("Primary"):
             return item_id
-        if item.get("SeriesId") and item.get("SeriesPrimaryImageTag"):
+        if item.get("SeriesId"):
             return identifier(item.get("SeriesId"))
         return None
 
@@ -1081,10 +1080,12 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             item_id = identifier(item.get("Id"))
             if item.get("Type") == "Episode":
                 sid = str(item.get("SeriesId") or "")
-                if sid and sid in seen_series:
+                sname_key = str(item.get("SeriesName") or "").strip().lower()
+                dedup_key = sname_key or sid
+                if dedup_key and dedup_key in seen_series:
                     continue
-                if sid:
-                    seen_series.add(sid)
+                if dedup_key:
+                    seen_series.add(dedup_key)
                 sources = item.get("MediaSources") or []
                 s = item.get("ParentIndexNumber")
                 e = item.get("IndexNumber")
@@ -1108,11 +1109,9 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 else:
                     action = "content:" + device_url(secret, "detail.json", item_id=item_id)
                 entry = button(series_name, action, titleFooter=text(footer, 80))
-                img_id = item_id
-                if not item.get("ImageTags", {}).get("Primary") and item.get("SeriesId"):
-                    img_id = identifier(item.get("SeriesId"))
-                if item.get("ImageTags", {}).get("Primary") or item.get("SeriesPrimaryImageTag"):
-                    entry["image"] = device_url(secret, f"image/{img_id}")
+                poster_id = pick_poster_id(item)
+                if poster_id:
+                    entry["image"] = device_url(secret, f"image/{poster_id}")
                 entries.append(entry)
             else:
                 entries.extend(make_item_cards(secret, [item]))
@@ -1139,8 +1138,14 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             reverse=True,
         )[:36]
         entries = []
+        seen_next: set[str] = set()
         for item in raw_next:
             item_id = identifier(item.get("Id"))
+            sname_key = str(item.get("SeriesName") or "").strip().lower() or str(item.get("SeriesId") or "")
+            if sname_key and sname_key in seen_next:
+                continue
+            if sname_key:
+                seen_next.add(sname_key)
             sources = item.get("MediaSources") or []
             s = item.get("ParentIndexNumber")
             e = item.get("IndexNumber")
@@ -1438,7 +1443,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         s = item.get("ParentIndexNumber")
         e = item.get("IndexNumber")
         ep_tag = f"S{s:02d}E{e:02d}" if isinstance(s, int) and isinstance(e, int) else ""
-        title_parts = [p for p in (series_name, ep_tag) if p]
+        title_parts = [p for p in (ep_tag, series_name) if p]
         if ep_name and (not ep_tag or not ep_name.upper().startswith(ep_tag)):
             title_parts.append(ep_name)
         dub_headline = " • ".join(title_parts) if title_parts else "Озвучка"

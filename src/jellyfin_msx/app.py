@@ -1325,7 +1325,15 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             ),
         )
         if start_id:
-            start_idx = next((i for i, e in enumerate(eps) if e.get("Id") == start_id), 0)
+            start_idx = next(
+                (
+                    i
+                    for i, e in enumerate(eps)
+                    if e.get("Id") == start_id
+                    or any(s.get("Id") == start_id for s in (e.get("MediaSources") or []))
+                ),
+                0,
+            )
             eps = eps[start_idx:]
         matched: list[tuple[dict, str]] = []
         for ep in eps:

@@ -19,6 +19,7 @@ from . import original_file
 from .config import Settings
 from .device_profile import MODEL, PROFILE_BASIS, evidence_warnings
 from .errors import PortalError
+from .hls_prefetch import HlsPrefetcher
 from .jellyfin import Jellyfin, identifier
 from .lifecycle import Lifecycle
 from .middleware import PairBodyLimit
@@ -56,6 +57,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
     subtitles = SubtitleResources(jellyfin, state)
     lifecycle = Lifecycle(clock=state.clock, maximum=settings.max_states)
     speed_streamer = SpeedStreamer()
+    hls_prefetcher = HlsPrefetcher(prefetch_ahead=3)
     # Native playback needs bearer URLs. Never emit request URLs from HTTP client logs.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
@@ -77,6 +79,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             except asyncio.CancelledError:
                 pass
             speed_streamer.stop()
+            await hls_prefetcher.close()
             await jellyfin.client.aclose()
 
     app = FastAPI(
@@ -107,6 +110,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             request.url.path.startswith("/msx/")
             and "/image/" not in request.url.path
             and "/speed-hls/" not in request.url.path
+            and "/hls-cache/" not in request.url.path
             and request.url.path != "/msx/bg.svg"
         ):
             return JSONResponse(wrapped(status=error.status, message=error.message))
@@ -1101,6 +1105,35 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             raise PortalError(404, "Speed stream segment not found.")
         return Response(data, media_type="video/MP2T", headers=headers)
 
+    @app.get("/msx/device/{secret}/hls-cache/{job_id}/{filename}")
+    async def hls_cache_file(secret: str, job_id: str, filename: str):
+        state.get(secret)
+        headers = {
+            "Access-Control-Allow-Origin": "*",
+            "Cross-Origin-Resource-Policy": "cross-origin",
+        }
+        if filename == "index.m3u8":
+            data = hls_prefetcher.get_manifest(job_id)
+            if not data:
+                raise PortalError(404, "Cached HLS playlist not found.")
+            return Response(data, media_type="application/vnd.apple.mpegurl", headers=headers)
+        if filename.startswith("seg_") and filename.endswith(".ts"):
+            idx_str = filename[4:-3]
+            if not idx_str.isdigit():
+                raise PortalError(404, "Invalid segment name.")
+            result = await hls_prefetcher.get_segment(job_id, int(idx_str))
+            if not result:
+                raise PortalError(404, "Cached HLS segment not found.")
+            raw, media_type = result
+            return Response(raw, media_type=media_type, headers=headers)
+        if filename.startswith("res_"):
+            result = await hls_prefetcher.get_resource(job_id, filename)
+            if not result:
+                raise PortalError(404, "Cached HLS resource not found.")
+            raw, media_type = result
+            return Response(raw, media_type=media_type, headers=headers)
+        raise PortalError(404, "HLS cache file not found.")
+
     @app.get("/msx/device/{secret}/resume.json")
     async def resume_items(secret: str):
         device = state.get(secret)
@@ -1780,6 +1813,12 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 raise PortalError(502, f"Failed to start {speed_streamer.speed:g}x stream: {exc}") from None
         else:
             speed_streamer.stop()
+            if decision.get("mode") == "DirectHLS":
+                try:
+                    cache_id = await hls_prefetcher.start(stream_url)
+                    final_url = device_url(secret, f"hls-cache/{cache_id}/index.m3u8")
+                except Exception:
+                    final_url = stream_url
         payload = {"url": final_url, "label": player_label}
         if skip_triggers:
             payload["properties"] = skip_triggers
@@ -1825,7 +1864,11 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             "version": "0.1.0",
             "profile": PROFILE_NAME,
             "device_verified": False,
-            "expires_in_seconds": max(0, int(device.expires - state.clock())),
+            "expires_in_seconds": (
+                None
+                if math.isinf(device.expires)
+                else max(0, int(device.expires - state.clock()))
+            ),
             "events": device.diagnostics,
         }
 

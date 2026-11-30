@@ -753,7 +753,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         dur_ticks = item.get("RunTimeTicks")
         data = await jellyfin.json("GET", f"/MediaSegments/{item_id}", device)
         labels = {"Intro": "⏩ Пропустить интро", "Outro": "⏩ Пропустить аутро"}
-        items = []
+        raw_buttons = []
         for seg in data.get("Items") or []:
             seg_type = str(seg.get("Type") or "")
             if seg_type not in labels or (only and seg_type != only):
@@ -766,53 +766,51 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 end_lbl = position_label(en)
                 near_end = isinstance(dur_ticks, int) and dur_ticks > 0 and (dur_ticks - en) <= 20 * 10_000_000
                 if seg_type == "Outro" and next_item_id:
-                    items.append(
-                        button(
-                            f"⏭ Следующая серия ({start_lbl})",
-                            "[close:skip-prompt|player:auto:next]",
-                            color=ACCENT,
-                            focus=(len(items) == 0),
-                        )
+                    raw_buttons.append(
+                        (f"⏭ Следующая серия ({start_lbl})", "[close:skip-prompt|player:auto:next]")
                     )
                     if isinstance(dur_ticks, int) and dur_ticks > 0 and (dur_ticks - en) > 20 * 10_000_000:
-                        items.append(
-                            button(
-                                f"⏩ Пропустить аутро  ({start_lbl} → {end_lbl})",
-                                f"[close:skip-prompt|player:seek:{end_s}]",
-                                color=PURPLE,
-                                focus=False,
-                            )
+                        raw_buttons.append(
+                            (f"⏩ Пропустить аутро ({start_lbl} → {end_lbl})", f"[close:skip-prompt|player:seek:{end_s}]")
                         )
                 elif seg_type == "Outro" and near_end:
-                    items.append(
-                        button(
-                            f"⏹ Завершить серию ({start_lbl})",
-                            "[close:skip-prompt|player:eject]",
-                            color=PURPLE,
-                            focus=(len(items) == 0),
-                        )
+                    raw_buttons.append(
+                        (f"⏹ Завершить серию ({start_lbl})", "[close:skip-prompt|player:eject]")
                     )
                 else:
-                    items.append(
-                        button(
-                            f"{labels[seg_type]}  ({start_lbl} → {end_lbl})",
-                            f"[close:skip-prompt|player:seek:{end_s}]",
-                            color=ACCENT if seg_type == "Intro" else PURPLE,
-                            focus=(len(items) == 0),
-                        )
+                    raw_buttons.append(
+                        (f"{labels[seg_type]} ({start_lbl} → {end_lbl})", f"[close:skip-prompt|player:seek:{end_s}]")
                     )
-        items.append(button("Смотреть дальше", "close:skip-prompt", color=SURFACE))
+        page_items = []
+        if len(raw_buttons) == 1:
+            b_title, b_action = raw_buttons[0]
+            page_items.append(
+                button(b_title, b_action, layout="0,7,7,1", color="msx-glass", focus=True)
+            )
+            page_items.append(
+                button("✕ Скрыть", "close:skip-prompt", layout="7,7,3,1", color="msx-glass")
+            )
+        else:
+            start_y = max(0, 7 - len(raw_buttons))
+            for idx_b, (b_title, b_action) in enumerate(raw_buttons):
+                page_items.append(
+                    button(
+                        b_title,
+                        b_action,
+                        layout=f"0,{start_y + idx_b},10,1",
+                        color="msx-glass",
+                        focus=(idx_b == 0),
+                    )
+                )
+            page_items.append(
+                button("✕ Скрыть", "close:skip-prompt", layout="0,7,10,1", color="msx-glass")
+            )
         return {
-            "type": "list",
+            "type": "pages",
             "flag": "skip-prompt",
-            "headline": "Пропуск",
-            "template": {
-                "type": "default",
-                "layout": "0,0,8,1",
-                "centration": "title",
-                "color": SURFACE,
-            },
-            "items": items,
+            "compress": True,
+            "transparent": 2,
+            "pages": [{"items": page_items}],
         }
 
     @app.api_route("/msx/device/{secret}/progress.json", methods=["GET", "POST"])

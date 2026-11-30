@@ -672,10 +672,20 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             "generation": device.authorization_generation,
         }
 
+    def direct_menu_content(secret: str = "local-tv") -> dict:
+        menu_action = "menu:" + device_url(secret, "menu.json")
+        page = content(
+            "Jellyfin",
+            [button("Открыть Jellyfin", menu_action, color=ACCENT, focus=True)],
+            background=url("/msx/bg.svg"),
+        )
+        page["ready"] = {"action": menu_action}
+        return page
+
     @app.get("/msx/pair.json")
     async def pairing(request: Request):
         if state.has_local_session():
-            return {"action": "menu:" + device_url("local-tv", "menu.json")}
+            return direct_menu_content("local-tv")
         limit(request, "new_pair", 10)
         secret, device = state.pair()
         return activation_page(secret, device)
@@ -694,7 +704,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
     @app.get("/msx/device/{secret}/pairing.json")
     async def pairing_status(secret: str):
         if state.has_local_session():
-            return {"action": "menu:" + device_url("local-tv", "menu.json")}
+            return direct_menu_content("local-tv")
         # Expired/unknown grants may receive only public recovery, never a library or code.
         try:
             device = state.get(secret, authenticated=False)

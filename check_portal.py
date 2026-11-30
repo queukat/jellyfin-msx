@@ -29,6 +29,9 @@ def main():
     start = fetch("/msx/start.json")
     check(start.get("parameter", "").startswith("menu:"), "start.json opens menu directly (persistent session)")
 
+    pair = fetch("/msx/pair.json")
+    check(pair.get("type") in ("pages", "list") and pair.get("ready", {}).get("action", "").startswith("menu:"), "pair.json returns valid MSX content with ready->menu redirect")
+
     menu = fetch("/msx/device/local-tv/menu.json")
     labels = [m.get("label", "") for m in menu.get("menu", [])]
     check("Продолжить" in labels and "Далее" in labels and "Недавние" in labels, "Sidebar has Продолжить, Далее, Недавние")

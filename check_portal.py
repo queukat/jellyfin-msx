@@ -4,7 +4,7 @@ import json
 import sys
 import urllib.request
 
-BASE = sys.argv[1] if len(sys.argv) > 1 else "http://192.168.100.212:8090"
+BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8090"
 FAILS: list[str] = []
 
 

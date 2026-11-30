@@ -719,40 +719,60 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             activation_png(url("/pair", activation=device.activation)), media_type="image/png"
         )
 
+    def saved_resume_sec(item: dict | None) -> int:
+        if not isinstance(item, dict):
+            return 0
+        ud = item.get("UserData")
+        if isinstance(ud, dict) and not ud.get("Played"):
+            ticks = ud.get("PlaybackPositionTicks")
+            if isinstance(ticks, int) and ticks >= 15 * 10_000_000:
+                return ticks // 10_000_000
+        return 0
+
     async def fetch_skip_props(
         secret: str,
         device,
         item_id: str,
         next_item_id: str | None = None,
         next_source_id: str | None = None,
+        start_sec: int = 0,
     ) -> dict[str, str]:
         props: dict[str, str] = {}
         try:
             data = await jellyfin.json("GET", f"/MediaSegments/{item_id}", device)
-            segs = [
-                seg
-                for seg in (data.get("Items") or [])
-                if str(seg.get("Type") or "") in {"Intro", "Outro"}
-                and isinstance(seg.get("StartTicks"), int)
-                and isinstance(seg.get("EndTicks"), int)
-                and seg["EndTicks"] > seg["StartTicks"] + 3 * 10_000_000
-            ]
-            if segs:
-                base_params = {"item_id": item_id}
-                if next_item_id:
-                    base_params["next_item_id"] = next_item_id
-                if next_source_id:
-                    base_params["next_source_id"] = next_source_id
+            spd = speed_streamer.speed
+            base_offset = start_sec if spd != 1.0 else 0
+            intro_end_s: int | None = None
+            outro_end_s: int | None = None
+            for seg in data.get("Items") or []:
+                seg_type = str(seg.get("Type") or "")
+                if seg_type not in {"Intro", "Outro"}:
+                    continue
+                st = seg.get("StartTicks")
+                en = seg.get("EndTicks")
+                if not (isinstance(st, int) and isinstance(en, int) and en > st + 3 * 10_000_000):
+                    continue
+                seg_start_s = st // 10_000_000
+                seg_end_s = en // 10_000_000
+                if seg_end_s <= base_offset + 2:
+                    continue
+                start_s = max(1, int(max(0, seg_start_s - base_offset) / spd))
+                end_s = max(1, int((seg_end_s - base_offset) / spd))
+                # Show only MSX's slim translucent player bar instead of a giant opaque panel modal.
+                props[f"trigger:{start_s}"] = "player:show"
+                if seg_type == "Intro" and intro_end_s is None:
+                    intro_end_s = end_s
+                elif seg_type == "Outro" and outro_end_s is None:
+                    outro_end_s = end_s
+            if intro_end_s is not None:
+                # Direct 1-click skip intro on the player bar — no giant MSX panel modal.
                 props["button:content:icon"] = "fast-forward"
-                props["button:content:action"] = "panel:" + device_url(
-                    secret, "skip.json", **base_params
+                props["button:content:action"] = f"player:seek:{intro_end_s}"
+            elif outro_end_s is not None:
+                props["button:content:icon"] = "skip-next" if next_item_id else "fast-forward"
+                props["button:content:action"] = (
+                    "player:auto:next" if next_item_id else f"player:seek:{outro_end_s}"
                 )
-                for seg in segs:
-                    spd = speed_streamer.speed
-                    start_s = max(1, int((seg["StartTicks"] // 10_000_000) / spd))
-                    # Show only MSX's slim translucent player bar (with ⏩ button)
-                    # instead of popping up MSX's giant opaque panel modal over the video.
-                    props[f"trigger:{start_s}"] = "player:show"
         except Exception:
             pass
         return props
@@ -769,6 +789,8 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         identifier(item_id)
         item = await jellyfin.item(device, item_id)
         dur_ticks = item.get("RunTimeTicks")
+        spd = speed_streamer.speed
+        base_offset = saved_resume_sec(item) if spd != 1.0 else 0
         data = await jellyfin.json("GET", f"/MediaSegments/{item_id}", device)
         labels = {"Intro": "⏩ Пропустить интро", "Outro": "⏩ Пропустить аутро"}
         raw_buttons = []
@@ -779,7 +801,10 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             st = seg.get("StartTicks")
             en = seg.get("EndTicks")
             if isinstance(st, int) and isinstance(en, int) and en > st + 3 * 10_000_000:
-                end_s = int((en // 10_000_000) / speed_streamer.speed)
+                seg_end_s = en // 10_000_000
+                if seg_end_s <= base_offset + 2:
+                    continue
+                end_s = max(1, int((seg_end_s - base_offset) / spd))
                 start_lbl = position_label(st)
                 end_lbl = position_label(en)
                 near_end = isinstance(dur_ticks, int) and dur_ticks > 0 and (dur_ticks - en) <= 20 * 10_000_000
@@ -1473,7 +1498,9 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                     force="false",
                     subtitle=-1,
                 )
-                skip_props = await fetch_skip_props(secret, device, item_id)
+                skip_props = await fetch_skip_props(
+                    secret, device, item_id, start_sec=saved_resume_sec(item)
+                )
                 entries.append(
                     button(
                         dname,
@@ -1490,7 +1517,9 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         device = state.get(secret)
         identifier(item_id)
         item = await jellyfin.item(device, item_id)
-        skip_triggers = await fetch_skip_props(secret, device, item_id)
+        skip_triggers = await fetch_skip_props(
+            secret, device, item_id, start_sec=saved_resume_sec(item)
+        )
 
         def play_button(label, force=False, subtitle=-1, source_override=None, **extra):
             src = source_override or selected
@@ -1701,12 +1730,20 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             player_label = f"{{txt:{ACCENT}:{text(lines[1], 32)}}} • {title_short}"
         else:
             player_label = text(lines[0], 60)
+        start_sec = 0
+        if speed_streamer.speed != 1.0:
+            try:
+                item_info = await jellyfin.item(device, item_id)
+                start_sec = saved_resume_sec(item_info)
+            except Exception:
+                pass
         skip_triggers = await fetch_skip_props(
             secret,
             device,
             item_id,
             next_item_id=next_item_id,
             next_source_id=next_source_id,
+            start_sec=start_sec,
         )
         try:
             await jellyfin.fetch(
@@ -1724,16 +1761,6 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 if isinstance(src_input, str) and not src_input.startswith(("http://", "https://")) and not Path(src_input).exists():
                     src_input = stream_url
                 orig_dur = float(decision.get("duration_s") or 0.0)
-                start_sec = 0
-                try:
-                    item_info = await jellyfin.item(device, item_id)
-                    ud = item_info.get("UserData")
-                    if isinstance(ud, dict) and not ud.get("Played"):
-                        ticks = ud.get("PlaybackPositionTicks")
-                        if isinstance(ticks, int) and ticks >= 15 * 10_000_000:
-                            start_sec = ticks // 10_000_000
-                except Exception:
-                    pass
                 job_id = await speed_streamer.start(
                     src_input, speed_streamer.speed, orig_duration_s=orig_dur, start_sec=start_sec
                 )

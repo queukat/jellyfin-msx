@@ -16,18 +16,32 @@ class SpeedStreamer:
     """Manages a single local ffmpeg HLS process for server-side 1.25x/1.5x playback."""
 
     def __init__(self):
-        self.speed: float = 1.0
         self.root = Path(tempfile.gettempdir()) / "jellyfin-msx-speed"
         self.root.mkdir(parents=True, exist_ok=True)
+        self._speed_file = self.root / "speed.txt"
+        self.speed: float = self._load_speed()
         self._proc: subprocess.Popen | None = None
         self._job_id: str | None = None
         self._job_dir: Path | None = None
         self._duration: float = 0.0
 
+    def _load_speed(self) -> float:
+        try:
+            val = float(self._speed_file.read_text(encoding="utf-8").strip())
+            if val in ALLOWED_SPEEDS:
+                return val
+        except Exception:
+            pass
+        return 1.0
+
     def set_speed(self, speed: float) -> float:
         if speed not in ALLOWED_SPEEDS:
             speed = 1.0
         self.speed = speed
+        try:
+            self._speed_file.write_text(f"{speed:g}", encoding="utf-8")
+        except Exception:
+            pass
         if speed == 1.0:
             self.stop()
         return self.speed

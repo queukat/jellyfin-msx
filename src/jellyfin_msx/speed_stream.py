@@ -102,7 +102,7 @@ class SpeedStreamer:
             "-hls_list_size",
             "0",
             "-hls_playlist_type",
-            "vod",
+            "event",
             "-hls_segment_filename",
             seg_pattern,
             str(playlist),
@@ -160,6 +160,19 @@ class SpeedStreamer:
             return ("\n".join(lines) + "\n").encode("utf-8")
         if playlist.exists():
             return playlist.read_bytes()
+        segs = sorted(self._job_dir.glob("seg_*.ts"))
+        if segs:
+            lines = [
+                "#EXTM3U",
+                "#EXT-X-VERSION:3",
+                f"#EXT-X-TARGETDURATION:{SEG_SECONDS + 1}",
+                "#EXT-X-MEDIA-SEQUENCE:0",
+                "#EXT-X-PLAYLIST-TYPE:EVENT",
+            ]
+            for seg in segs[:-1] or segs:
+                lines.append(f"#EXTINF:{SEG_SECONDS:.3f},")
+                lines.append(seg.name)
+            return ("\n".join(lines) + "\n").encode("utf-8")
         return None
 
     async def wait_segment(self, job_id: str, filename: str, timeout: float = 20.0) -> bytes | None:

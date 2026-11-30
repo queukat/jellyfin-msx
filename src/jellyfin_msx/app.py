@@ -103,7 +103,11 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         return url(f"/msx/device/{secret}/{endpoint}", **params)
 
     def failure(request, error):
-        if request.url.path.startswith("/msx/") and "/image/" not in request.url.path:
+        if (
+            request.url.path.startswith("/msx/")
+            and "/image/" not in request.url.path
+            and "/speed-hls/" not in request.url.path
+        ):
             return JSONResponse(wrapped(status=error.status, message=error.message))
         data = {"error": error.message}
         if request.url.path.startswith("/api/playback/"):

@@ -49,7 +49,13 @@ class SpeedStreamer:
         self._job_dir = None
         self._duration = 0.0
 
-    async def start(self, source_url: str, speed: float, orig_duration_s: float = 0.0) -> str:
+    async def start(
+        self,
+        source_url: str,
+        speed: float,
+        orig_duration_s: float = 0.0,
+        start_sec: int = 0,
+    ) -> str:
         self.stop()
         job_id = secrets.token_hex(8)
         job_dir = self.root / job_id
@@ -63,6 +69,10 @@ class SpeedStreamer:
             "-loglevel",
             "error",
             "-y",
+        ]
+        if start_sec >= 15:
+            cmd += ["-ss", str(start_sec)]
+        cmd += [
             "-i",
             source_url,
             "-map",
@@ -116,7 +126,8 @@ class SpeedStreamer:
         )
         self._job_id = job_id
         self._job_dir = job_dir
-        self._duration = (orig_duration_s / speed) if orig_duration_s > 0 else 0.0
+        rem_orig = max(0.0, orig_duration_s - start_sec) if orig_duration_s > 0 else 0.0
+        self._duration = (rem_orig / speed) if rem_orig > 0 else 0.0
 
         # Wait until seg_0000.ts is fully finalized (seg_0001.ts started or ffmpeg exited)
         seg0 = job_dir / "seg_0000.ts"

@@ -107,6 +107,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             request.url.path.startswith("/msx/")
             and "/image/" not in request.url.path
             and "/speed-hls/" not in request.url.path
+            and request.url.path != "/msx/bg.svg"
         ):
             return JSONResponse(wrapped(status=error.status, message=error.message))
         data = {"error": error.message}
@@ -585,6 +586,27 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
     def css():
         return Response(PAIR_CSS, media_type="text/css")
 
+    @app.get("/msx/bg.svg")
+    def jellyfin_bg():
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" preserveAspectRatio="none">'
+            "<defs>"
+            '<radialGradient id="c" cx="15%" cy="10%" r="70%">'
+            '<stop offset="0%" stop-color="#00a4dc" stop-opacity="0.22"/>'
+            '<stop offset="100%" stop-color="#101014" stop-opacity="0"/>'
+            "</radialGradient>"
+            '<radialGradient id="p" cx="88%" cy="18%" r="65%">'
+            '<stop offset="0%" stop-color="#aa5cc3" stop-opacity="0.24"/>'
+            '<stop offset="100%" stop-color="#101014" stop-opacity="0"/>'
+            "</radialGradient>"
+            "</defs>"
+            '<rect width="1280" height="720" fill="#101014"/>'
+            '<rect width="1280" height="720" fill="url(#c)"/>'
+            '<rect width="1280" height="720" fill="url(#p)"/>'
+            "</svg>"
+        )
+        return Response(svg, media_type="image/svg+xml")
+
     @app.get("/msx/start.json")
     def start():
         if state.has_local_session():
@@ -725,16 +747,11 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                     secret, "skip.json", **base_params
                 )
                 for seg in segs:
-                    seg_type = str(seg["Type"])
                     spd = speed_streamer.speed
                     start_s = max(1, int((seg["StartTicks"] // 10_000_000) / spd))
-                    end_s = int((seg["EndTicks"] // 10_000_000) / spd)
-                    hide_s = min(start_s + 12, end_s)
-                    props[f"trigger:{start_s}"] = "panel:" + device_url(
-                        secret, "skip.json", only=seg_type, **base_params
-                    )
-                    if hide_s > start_s:
-                        props[f"trigger:{hide_s}"] = "close:skip-prompt"
+                    # Show only MSX's slim translucent player bar (with ⏩ button)
+                    # instead of popping up MSX's giant opaque panel modal over the video.
+                    props[f"trigger:{start_s}"] = "player:show"
         except Exception:
             pass
         return props
@@ -782,32 +799,28 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                         (f"{labels[seg_type]} ({start_lbl} → {end_lbl})", f"[close:skip-prompt|player:seek:{end_s}]")
                     )
         page_items = []
-        if len(raw_buttons) == 1:
-            b_title, b_action = raw_buttons[0]
+        for idx_b, (b_title, b_action) in enumerate(raw_buttons):
             page_items.append(
-                button(b_title, b_action, layout="0,7,7,1", color="msx-glass", focus=True)
-            )
-            page_items.append(
-                button("✕ Скрыть", "close:skip-prompt", layout="7,7,3,1", color="msx-glass")
-            )
-        else:
-            start_y = max(0, 7 - len(raw_buttons))
-            for idx_b, (b_title, b_action) in enumerate(raw_buttons):
-                page_items.append(
-                    button(
-                        b_title,
-                        b_action,
-                        layout=f"0,{start_y + idx_b},10,1",
-                        color="msx-glass",
-                        focus=(idx_b == 0),
-                    )
+                button(
+                    b_title,
+                    b_action,
+                    layout=f"0,{idx_b},10,1",
+                    color=ACCENT if idx_b == 0 else PURPLE,
+                    focus=(idx_b == 0),
                 )
-            page_items.append(
-                button("✕ Скрыть", "close:skip-prompt", layout="0,7,10,1", color="msx-glass")
             )
+        page_items.append(
+            button(
+                "✕ Скрыть",
+                "close:skip-prompt",
+                layout=f"0,{len(raw_buttons)},10,1",
+                color="msx-glass",
+            )
+        )
         return {
             "type": "pages",
             "flag": "skip-prompt",
+            "headline": "Пропуск",
             "compress": True,
             "transparent": 2,
             "pages": [{"items": page_items}],
@@ -841,7 +854,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 )
         except Exception:
             pass
-        return wrapped(None)
+        return wrapped({})
 
     def progress_triggers(secret: str, item: dict) -> dict[str, str]:
         item_id = str(item.get("Id") or "")
@@ -850,14 +863,24 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         triggers: dict[str, str] = {}
         dur_ticks = item.get("RunTimeTicks")
         dur_s = dur_ticks // 10_000_000 if isinstance(dur_ticks, int) and dur_ticks > 0 else 1500
+        spd = speed_streamer.speed
+        user_data = item.get("UserData")
+        saved_s = 0
+        if isinstance(user_data, dict) and not user_data.get("Played"):
+            ticks = user_data.get("PlaybackPositionTicks")
+            if isinstance(ticks, int) and ticks >= 15 * 10_000_000:
+                saved_s = ticks // 10_000_000
+        base_offset = saved_s if spd != 1.0 else 0
         for mark in (60, 180, 360, 600, 900, 1200, 1500, 2100, 2700, 3600, 4800, 6000):
-            if mark < int(dur_s * 0.88):
-                triggers[f"trigger:{mark}"] = "execute:silent:" + device_url(
+            if mark > base_offset and mark < int(dur_s * 0.88):
+                trig_s = max(1, int((mark - base_offset) / spd))
+                triggers[f"trigger:{trig_s}"] = "execute:silent:" + device_url(
                     secret, "progress.json", item_id=item_id, sec=mark
                 )
         watched_mark = max(120, int(dur_s * 0.88))
-        if watched_mark < dur_s:
-            triggers[f"trigger:{watched_mark}"] = "execute:silent:" + device_url(
+        if watched_mark > base_offset and watched_mark < dur_s:
+            trig_w = max(1, int((watched_mark - base_offset) / spd))
+            triggers[f"trigger:{trig_w}"] = "execute:silent:" + device_url(
                 secret, "progress.json", item_id=item_id, watched="true"
             )
         return triggers
@@ -878,16 +901,27 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             "trigger:complete": complete_action,
         }
         props.update(progress_triggers(secret, item))
-        if item_id:
+        if item_id and speed_streamer.speed == 1.0:
             props["resume:key"] = f"jf:{item_id}"
         user_data = item.get("UserData")
-        if isinstance(user_data, dict) and not user_data.get("Played"):
+        if speed_streamer.speed == 1.0 and isinstance(user_data, dict) and not user_data.get("Played"):
             ticks = user_data.get("PlaybackPositionTicks")
             if isinstance(ticks, int) and ticks >= 15 * 10_000_000:
                 props["trigger:load"] = f"player:seek:{ticks // 10_000_000}"
         if extra_triggers:
             props.update(extra_triggers)
         return props
+
+    def pick_poster_id(item: dict) -> str | None:
+        item_id = identifier(item.get("Id"))
+        if item.get("Type") == "Episode" and item.get("SeriesId"):
+            if item.get("SeriesPrimaryImageTag") or not item.get("ImageTags", {}).get("Primary"):
+                return identifier(item.get("SeriesId"))
+        if item.get("ImageTags", {}).get("Primary"):
+            return item_id
+        if item.get("SeriesId") and item.get("SeriesPrimaryImageTag"):
+            return identifier(item.get("SeriesId"))
+        return None
 
     def make_item_cards(secret: str, items: list[dict]) -> list[dict]:
         entries = []
@@ -909,7 +943,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 parts = []
                 if year:
                     parts.append(str(year))
-                if isinstance(rating, (int, float)):
+                if isinstance(rating, (int, float)) and 0 < rating <= 10:
                     parts.append(f"★ {rating:.1f}")
                 footer = " • ".join(parts) if parts else str(item.get("Type", ""))
             entry = button(
@@ -917,11 +951,9 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 "content:" + device_url(secret, endpoint, **params),
                 titleFooter=text(footer, 80),
             )
-            img_id = item_id
-            if not item.get("ImageTags", {}).get("Primary") and item.get("SeriesId"):
-                img_id = identifier(item.get("SeriesId"))
-            if item.get("ImageTags", {}).get("Primary") or item.get("SeriesPrimaryImageTag"):
-                entry["image"] = device_url(secret, f"image/{img_id}")
+            poster_id = pick_poster_id(item)
+            if poster_id:
+                entry["image"] = device_url(secret, f"image/{poster_id}")
             entries.append(entry)
         return entries
 
@@ -979,6 +1011,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         ]
         return {
             "headline": f"{{txt:{ACCENT}:Jelly}}{{txt:{PURPLE}:fin}}",
+            "background": url("/msx/bg.svg"),
             "cache": False,
             "reuse": False,
             "menu": items,
@@ -999,31 +1032,39 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             entries.append(
                 button(
                     prefix + labels[spd],
-                    "menu:" + device_url(secret, "set-speed.json", value=spd),
+                    "content:" + device_url(secret, "set-speed.json", value=spd),
                     color=ACCENT if active else SURFACE,
                     focus=active,
                 )
             )
-        return content(f"Скорость воспроизведения ({speed_streamer.speed:g}x)", entries)
+        return content(
+            f"Скорость воспроизведения ({speed_streamer.speed:g}x)",
+            entries,
+            background=url("/msx/bg.svg"),
+        )
 
     @app.get("/msx/device/{secret}/set-speed.json")
     async def set_speed_action(secret: str, value: float = 1.0):
         state.get(secret)
         speed_streamer.set_speed(value)
-        return await menu(secret)
+        return await speed_menu(secret)
 
     @app.get("/msx/device/{secret}/speed-hls/{job_id}/{filename}")
     async def speed_hls_file(secret: str, job_id: str, filename: str):
         state.get(secret)
+        headers = {
+            "Access-Control-Allow-Origin": "*",
+            "Cross-Origin-Resource-Policy": "cross-origin",
+        }
         if filename == "index.m3u8":
             data = speed_streamer.build_vod_manifest(job_id)
             if not data:
                 raise PortalError(404, "Speed stream playlist not found.")
-            return Response(data, media_type="application/vnd.apple.mpegurl")
+            return Response(data, media_type="application/vnd.apple.mpegurl", headers=headers)
         data = await speed_streamer.wait_segment(job_id, filename)
         if not data:
             raise PortalError(404, "Speed stream segment not found.")
-        return Response(data, media_type="video/MP2T")
+        return Response(data, media_type="video/MP2T", headers=headers)
 
     @app.get("/msx/device/{secret}/resume.json")
     async def resume_items(secret: str):
@@ -1035,9 +1076,15 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             params={"Limit": 24, "MediaTypes": "Video", "Fields": "Overview,MediaSources"},
         )
         entries = []
+        seen_series: set[str] = set()
         for item in result.get("Items", []):
             item_id = identifier(item.get("Id"))
             if item.get("Type") == "Episode":
+                sid = str(item.get("SeriesId") or "")
+                if sid and sid in seen_series:
+                    continue
+                if sid:
+                    seen_series.add(sid)
                 sources = item.get("MediaSources") or []
                 s = item.get("ParentIndexNumber")
                 e = item.get("IndexNumber")
@@ -1071,7 +1118,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 entries.extend(make_item_cards(secret, [item]))
         if not entries:
             entries = [button("Пока пусто", "info:Начните смотреть любой фильм или серию.")]
-        return content("Продолжить просмотр", entries, posters=True)
+        return content("Продолжить просмотр", entries, posters=True, background=url("/msx/bg.svg"))
 
     @app.get("/msx/device/{secret}/nextup.json")
     async def nextup_items(secret: str):
@@ -1135,15 +1182,13 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                         titleFooter=text(footer, 80),
                         properties=make_player_props(secret, item),
                     )
-            img_id = item_id
-            if not item.get("ImageTags", {}).get("Primary") and item.get("SeriesId"):
-                img_id = identifier(item.get("SeriesId"))
-            if item.get("ImageTags", {}).get("Primary") or item.get("SeriesPrimaryImageTag"):
-                entry["image"] = device_url(secret, f"image/{img_id}")
+            poster_id = pick_poster_id(item)
+            if poster_id:
+                entry["image"] = device_url(secret, f"image/{poster_id}")
             entries.append(entry)
         if not entries:
             entries = [button("Пока пусто", "info:Нет следующих серий для просмотра.")]
-        return content("Далее", entries, posters=True)
+        return content("Далее", entries, posters=True, background=url("/msx/bg.svg"))
 
     @app.get("/msx/device/{secret}/latest.json")
     async def latest_items(secret: str):
@@ -1164,7 +1209,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         entries = make_item_cards(secret, result.get("Items", []))
         if not entries:
             entries = [button("Пока пусто", "info:Недавно добавленных файлов нет.")]
-        return content("Недавно добавленные", entries, posters=True)
+        return content("Недавно добавленные", entries, posters=True, background=url("/msx/bg.svg"))
 
     @app.get("/msx/device/{secret}/home.json")
     async def home(secret: str):
@@ -1287,11 +1332,11 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 if item.get("ImageTags", {}).get("Primary") or item.get("SeriesPrimaryImageTag"):
                     entry["image"] = device_url(secret, f"image/{img_id}")
                 entries.append(entry)
-            return content("Серии", entries, posters=True)
+            return content("Серии", entries, posters=True, background=url("/msx/bg.svg"))
         entries = make_item_cards(secret, raw_items)
         if not entries:
             entries.append(button("No items available", "info:This folder has no available items."))
-        return content("Библиотека", entries, posters=True)
+        return content("Библиотека", entries, posters=True, background=url("/msx/bg.svg"))
 
     @app.get("/msx/device/{secret}/playlist.json")
     async def episode_playlist(
@@ -1388,9 +1433,15 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         identifier(item_id)
         item = await jellyfin.item(device, item_id)
         sources = item.get("MediaSources") or []
+        series_name = str(item.get("SeriesName") or "").strip()
+        ep_name = str(item.get("Name") or "").strip()
         s = item.get("ParentIndexNumber")
         e = item.get("IndexNumber")
-        ep_tag = f"S{s:02d}E{e:02d}" if isinstance(s, int) and isinstance(e, int) else item.get("Name", "")
+        ep_tag = f"S{s:02d}E{e:02d}" if isinstance(s, int) and isinstance(e, int) else ""
+        title_parts = [p for p in (series_name, ep_tag) if p]
+        if ep_name and (not ep_tag or not ep_name.upper().startswith(ep_tag)):
+            title_parts.append(ep_name)
+        dub_headline = " • ".join(title_parts) if title_parts else "Озвучка"
         entries = []
         for idx, src in enumerate(sources):
             dname = str(src.get("Name") or f"Вариант {idx + 1}").strip()
@@ -1426,7 +1477,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                         properties=make_player_props(secret, item, extra_triggers=skip_props),
                     )
                 )
-        return content(f"Озвучка • {ep_tag}", entries)
+        return content(dub_headline, entries, background=url("/msx/bg.svg"))
 
     @app.get("/msx/device/{secret}/detail.json")
     async def detail(secret: str, item_id: ItemId):
@@ -1667,8 +1718,18 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 if isinstance(src_input, str) and not src_input.startswith(("http://", "https://")) and not Path(src_input).exists():
                     src_input = stream_url
                 orig_dur = float(decision.get("duration_s") or 0.0)
+                start_sec = 0
+                try:
+                    item_info = await jellyfin.item(device, item_id)
+                    ud = item_info.get("UserData")
+                    if isinstance(ud, dict) and not ud.get("Played"):
+                        ticks = ud.get("PlaybackPositionTicks")
+                        if isinstance(ticks, int) and ticks >= 15 * 10_000_000:
+                            start_sec = ticks // 10_000_000
+                except Exception:
+                    pass
                 job_id = await speed_streamer.start(
-                    src_input, speed_streamer.speed, orig_duration_s=orig_dur
+                    src_input, speed_streamer.speed, orig_duration_s=orig_dur, start_sec=start_sec
                 )
                 final_url = device_url(secret, f"speed-hls/{job_id}/index.m3u8")
                 player_label = f"{{txt:{PURPLE}:{speed_streamer.speed:g}x}} • {player_label}"

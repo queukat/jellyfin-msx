@@ -8,7 +8,13 @@ def text(value, limit=500):
     return re.sub(r"[{}\[\]|<>\x00-\x1f]", " ", str(value or ""))[:limit]
 
 
-def content(headline: str, items: list[dict], posters=False, episodes=False):
+def content(
+    headline: str,
+    items: list[dict],
+    posters=False,
+    episodes=False,
+    background: str | None = None,
+):
     if episodes:
         template = {
             "type": "teaser",
@@ -33,7 +39,7 @@ def content(headline: str, items: list[dict], posters=False, episodes=False):
             "truncation": "title",
             "color": SURFACE,
         }
-    return {
+    res = {
         "type": "list",
         "headline": text(headline),
         "extension": f"{{txt:{ACCENT}:Jelly}}{{txt:{PURPLE}:fin}}",
@@ -43,6 +49,9 @@ def content(headline: str, items: list[dict], posters=False, episodes=False):
         "template": template,
         "items": items or [{"title": "No items available", "action": "back"}],
     }
+    if background:
+        res["background"] = background
+    return res
 
 
 def wrapped(data=None, status=200, message=None):

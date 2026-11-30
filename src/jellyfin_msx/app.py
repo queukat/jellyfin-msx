@@ -588,21 +588,22 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
 
     @app.get("/msx/bg.svg")
     def jellyfin_bg():
+        # Jellyfin Blue Radiance theme radial gradient
         svg = (
             '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" preserveAspectRatio="none">'
             "<defs>"
-            '<radialGradient id="c" cx="15%" cy="10%" r="70%">'
-            '<stop offset="0%" stop-color="#00a4dc" stop-opacity="0.22"/>'
-            '<stop offset="100%" stop-color="#101014" stop-opacity="0"/>'
+            '<radialGradient id="br" cx="50%" cy="0%" r="85%">'
+            '<stop offset="0%" stop-color="#0d4a8a"/>'
+            '<stop offset="45%" stop-color="#06254d"/>'
+            '<stop offset="100%" stop-color="#010e22"/>'
             "</radialGradient>"
-            '<radialGradient id="p" cx="88%" cy="18%" r="65%">'
-            '<stop offset="0%" stop-color="#aa5cc3" stop-opacity="0.24"/>'
-            '<stop offset="100%" stop-color="#101014" stop-opacity="0"/>'
+            '<radialGradient id="glow" cx="15%" cy="15%" r="55%">'
+            '<stop offset="0%" stop-color="#00a4dc" stop-opacity="0.22"/>'
+            '<stop offset="100%" stop-color="#010e22" stop-opacity="0"/>'
             "</radialGradient>"
             "</defs>"
-            '<rect width="1280" height="720" fill="#101014"/>'
-            '<rect width="1280" height="720" fill="url(#c)"/>'
-            '<rect width="1280" height="720" fill="url(#p)"/>'
+            '<rect width="1280" height="720" fill="url(#br)"/>'
+            '<rect width="1280" height="720" fill="url(#glow)"/>'
             "</svg>"
         )
         return Response(svg, media_type="image/svg+xml")
@@ -674,7 +675,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
     @app.get("/msx/pair.json")
     async def pairing(request: Request):
         if state.has_local_session():
-            return await home("local-tv")
+            return {"action": "menu:" + device_url("local-tv", "menu.json")}
         limit(request, "new_pair", 10)
         secret, device = state.pair()
         return activation_page(secret, device)
@@ -693,7 +694,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
     @app.get("/msx/device/{secret}/pairing.json")
     async def pairing_status(secret: str):
         if state.has_local_session():
-            return await home("local-tv")
+            return {"action": "menu:" + device_url("local-tv", "menu.json")}
         # Expired/unknown grants may receive only public recovery, never a library or code.
         try:
             device = state.get(secret, authenticated=False)

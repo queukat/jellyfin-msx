@@ -5,11 +5,11 @@ not CSS injected into the vendor runtime.
 """
 
 PRODUCT = "Jellyfin"
-SURFACE = "#1c1f2b"
+SURFACE = "#0c2240"
 ACCENT = "#00a4dc"
-PURPLE = "#aa5cc3"
-INK = "#101014"
-TEXT = "#f4f7fa"
+PURPLE = "#4fc3f7"
+INK = "#011026"
+TEXT = "#f0f6fc"
 
 PAIR_CSS = (
     """

@@ -7,9 +7,12 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import httpx
+
 ALLOWED_SPEEDS = (1.0, 1.25, 1.5)
 SEG_SECONDS = 4
 SAFE_FILE = re.compile(r"^(index\.m3u8|seg_([0-9]{4,6})\.ts)$")
+EXTINF_RE = re.compile(r"^#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)", re.MULTILINE)
 
 
 class SpeedStreamer:
@@ -24,56 +27,20 @@ class SpeedStreamer:
         self._job_id: str | None = None
         self._job_dir: Path | None = None
         self._duration: float = 0.0
-        self._tail_ts: bytes | None = None
 
-    def _get_tail_ts(self) -> bytes:
-        """Tiny valid 0.04s silent black MPEG-TS so synthetic VOD tail segments never 404."""
-        if self._tail_ts is not None:
-            return self._tail_ts
+    async def _probe_hls_duration(self, url: str) -> float:
+        """Sum #EXTINF lines from an upstream HLS playlist for exact duration."""
+        if not url.startswith(("http://", "https://")):
+            return 0.0
         try:
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            res = subprocess.run(
-                [
-                    "ffmpeg",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "color=c=black:s=16x16:r=25:d=0.04",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "anullsrc=r=44100:cl=stereo",
-                    "-t",
-                    "0.04",
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "ultrafast",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "64k",
-                    "-f",
-                    "mpegts",
-                    "pipe:1",
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-                creationflags=creationflags,
-            )
-            if res.returncode == 0 and res.stdout:
-                self._tail_ts = res.stdout
-                return self._tail_ts
+            async with httpx.AsyncClient(follow_redirects=True, timeout=5.0) as client:
+                resp = await client.get(url)
+                if resp.status_code != 200:
+                    return 0.0
+                vals = [float(m) for m in EXTINF_RE.findall(resp.text)]
+                return sum(vals) if vals else 0.0
         except Exception:
-            pass
-        self._tail_ts = b""
-        return self._tail_ts
+            return 0.0
 
     def _load_speed(self) -> float:
         try:
@@ -201,7 +168,9 @@ class SpeedStreamer:
         )
         self._job_id = job_id
         self._job_dir = job_dir
-        rem_orig = max(0.0, orig_duration_s - start_sec) if orig_duration_s > 0 else 0.0
+        exact_dur = await self._probe_hls_duration(source_url)
+        effective_orig = exact_dur if exact_dur > 0 else orig_duration_s
+        rem_orig = max(0.0, effective_orig - start_sec) if effective_orig > 0 else 0.0
         self._duration = (rem_orig / speed) if rem_orig > 0 else 0.0
 
         # Wait until seg_0000.ts is fully finalized (seg_0001.ts started or ffmpeg exited)
@@ -227,8 +196,10 @@ class SpeedStreamer:
             if "#EXT-X-ENDLIST" in text:
                 return text.encode("utf-8")
         if self._duration > 0:
-            full_count = int(self._duration // SEG_SECONDS)
-            rem = self._duration - full_count * SEG_SECONDS
+            # Stay slightly conservative (-0.5s) so synthetic VOD never lists a non-existent tail segment.
+            safe_dur = max(float(SEG_SECONDS), self._duration - 0.5)
+            full_count = int(safe_dur // SEG_SECONDS)
+            rem = safe_dur - full_count * SEG_SECONDS
             lines = [
                 "#EXTM3U",
                 "#EXT-X-VERSION:3",
@@ -239,7 +210,7 @@ class SpeedStreamer:
             for i in range(full_count):
                 lines.append(f"#EXTINF:{SEG_SECONDS:.3f},")
                 lines.append(f"seg_{i:04d}.ts")
-            if rem >= 0.25:
+            if rem >= 1.0:
                 lines.append(f"#EXTINF:{rem:.3f},")
                 lines.append(f"seg_{full_count:04d}.ts")
             lines.append("#EXT-X-ENDLIST")
@@ -278,12 +249,6 @@ class SpeedStreamer:
             if target.exists() and (next_seg.exists() or proc_done):
                 return target.read_bytes()
             if proc_done:
-                if target.exists():
-                    return target.read_bytes()
-                if idx > 0 and (self._job_dir / "seg_0000.ts").exists():
-                    tail = self._get_tail_ts()
-                    if tail:
-                        return tail
-                return None
+                return target.read_bytes() if target.exists() else None
             await asyncio.sleep(0.15)
         return target.read_bytes() if target.exists() else None

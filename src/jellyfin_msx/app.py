@@ -740,7 +740,14 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         if isinstance(ud, dict) and not ud.get("Played"):
             ticks = ud.get("PlaybackPositionTicks")
             if isinstance(ticks, int) and ticks >= 15 * 10_000_000:
-                return ticks // 10_000_000
+                sec = ticks // 10_000_000
+                dur_ticks = item.get("RunTimeTicks")
+                if isinstance(dur_ticks, int) and dur_ticks > 0:
+                    dur_s = dur_ticks // 10_000_000
+                    # If <3 min left or >=85% watched, treat as fresh start rather than a tiny stub
+                    if (dur_s - sec) < 180 or sec >= int(dur_s * 0.85):
+                        return 0
+                return sec
         return 0
 
     async def fetch_skip_props(
@@ -756,8 +763,8 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             data = await jellyfin.json("GET", f"/MediaSegments/{item_id}", device)
             spd = speed_streamer.speed
             base_offset = start_sec if spd != 1.0 else 0
-            intro_end_s: int | None = None
-            outro_end_s: int | None = None
+            intro_window: tuple[int, int] | None = None
+            outro_window: tuple[int, int] | None = None
             for seg in data.get("Items") or []:
                 seg_type = str(seg.get("Type") or "")
                 if seg_type not in {"Intro", "Outro"}:
@@ -771,22 +778,31 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                 if seg_end_s <= base_offset + 2:
                     continue
                 start_s = max(1, int(max(0, seg_start_s - base_offset) / spd))
-                end_s = max(1, int((seg_end_s - base_offset) / spd))
-                # Show only MSX's slim translucent player bar instead of a giant opaque panel modal.
-                props[f"trigger:{start_s}"] = "player:show"
-                if seg_type == "Intro" and intro_end_s is None:
-                    intro_end_s = end_s
-                elif seg_type == "Outro" and outro_end_s is None:
-                    outro_end_s = end_s
-            if intro_end_s is not None:
-                # Direct 1-click skip intro on the player bar — no giant MSX panel modal.
+                end_s = max(start_s + 1, int((seg_end_s - base_offset) / spd))
+                if seg_type == "Intro" and intro_window is None:
+                    intro_window = (start_s, end_s)
+                elif seg_type == "Outro" and outro_window is None:
+                    outro_window = (start_s, end_s)
+
+            if intro_window is not None:
+                i_start, i_end = intro_window
+                # Active ONLY during the Intro window; auto-focuses ⏩ on intro start and disables after.
                 props["button:content:icon"] = "fast-forward"
-                props["button:content:action"] = f"player:seek:{intro_end_s}"
-            elif outro_end_s is not None:
-                props["button:content:icon"] = "skip-next" if next_item_id else "fast-forward"
                 props["button:content:action"] = (
-                    "player:auto:next" if next_item_id else f"player:seek:{outro_end_s}"
+                    f"[player:seek:{i_end}|player:button:content:disable|player:button:play_pause:focus]"
                 )
+                props["button:content:enable"] = "true" if i_start <= 3 else "false"
+                props[f"trigger:{i_start}"] = (
+                    "[player:button:content:enable|player:show|player:button:content:focus]"
+                )
+                props[f"trigger:{i_end}"] = (
+                    "[player:button:content:disable|player:button:play_pause:focus]"
+                )
+
+            if outro_window is not None:
+                o_start, _o_end = outro_window
+                # At ending start, show the slim bar and jump focus straight onto ⏭ (Next Episode)
+                props[f"trigger:{o_start}"] = "[player:show|player:button:next:focus]"
         except Exception:
             pass
         return props
@@ -949,7 +965,13 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
             if isinstance(ticks, int) and ticks >= 15 * 10_000_000:
                 props["trigger:load"] = f"player:seek:{ticks // 10_000_000}"
         if extra_triggers:
-            props.update(extra_triggers)
+            for k, v in extra_triggers.items():
+                if k in props and k.startswith("trigger:") and props[k] != v:
+                    a = props[k].strip("[]")
+                    b = v.strip("[]")
+                    props[k] = f"[{a}|{b}]"
+                else:
+                    props[k] = v
         return props
 
     def pick_poster_id(item: dict) -> str | None:

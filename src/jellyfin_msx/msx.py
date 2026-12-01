@@ -27,6 +27,7 @@ def content(
         template = {
             "type": "separate",
             "layout": "0,0,2,3",
+            "offset": "0,0,0,0.4",
             "color": SURFACE,
             "imageFiller": "width",
             "truncation": "title",

@@ -330,14 +330,19 @@ async def _resolve(
     if not source_id:
         raise PortalError(502, "Jellyfin returned a media source without an identifier.")
     raw_path = str(selected.get("Path") or "")
-    if (
-        not force
-        and subtitle < 0
-        and raw_path.startswith(("http://127.0.0.1:", "http://localhost:"))
-        and ("format=hls" in raw_path.lower() or ".m3u8" in raw_path.lower())
-    ):
-        jf_parts = urlsplit(jellyfin.settings.jellyfin_url)
-        src_parts = urlsplit(raw_path)
+    jf_parts = urlsplit(jellyfin.settings.jellyfin_url)
+    src_parts = urlsplit(raw_path)
+    is_local_jf_origin = src_parts.scheme in {"http", "https"} and (
+        src_parts.hostname in {"127.0.0.1", "localhost", jf_parts.hostname}
+        and (src_parts.port == jf_parts.port or src_parts.port is None)
+    )
+    is_hls_source = (
+        lower(selected.get("Container")) == "hls"
+        or "format=hls" in raw_path.lower()
+        or ".m3u8" in raw_path.lower()
+        or "/hls?" in raw_path.lower()
+    )
+    if not force and subtitle < 0 and is_local_jf_origin and is_hls_source:
         direct_hls_url = urlunsplit(
             (jf_parts.scheme, jf_parts.netloc, src_parts.path, src_parts.query, "")
         )

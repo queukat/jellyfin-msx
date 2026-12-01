@@ -27,6 +27,15 @@ class SpeedStreamer:
         self._job_id: str | None = None
         self._job_dir: Path | None = None
         self._duration: float = 0.0
+        self._seq: int = 0
+        self._lock = asyncio.Lock()
+
+    def next_seq(self) -> int:
+        self._seq += 1
+        return self._seq
+
+    def is_stale(self, seq: int | None) -> bool:
+        return seq is not None and seq < self._seq
 
     async def _probe_hls_duration(self, url: str) -> float:
         """Sum #EXTINF lines from an upstream HLS playlist for exact duration."""
@@ -86,102 +95,112 @@ class SpeedStreamer:
         speed: float,
         orig_duration_s: float = 0.0,
         start_sec: int = 0,
-    ) -> str:
-        self.stop()
-        job_id = secrets.token_hex(8)
-        job_dir = self.root / job_id
-        job_dir.mkdir(parents=True, exist_ok=True)
-        playlist = job_dir / "index.m3u8"
-        seg_pattern = str(job_dir / "seg_%04d.ts")
-
-        cmd = [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-        ]
-        if source_url.startswith(("http://", "https://")):
-            cmd += [
-                "-reconnect",
-                "1",
-                "-reconnect_streamed",
-                "1",
-                "-reconnect_delay_max",
-                "5",
-                "-rw_timeout",
-                "15000000",
-            ]
-        if start_sec >= 15:
-            cmd += ["-ss", str(start_sec)]
-        cmd += [
-            "-i",
-            source_url,
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a:0?",
-            "-filter:v",
-            f"setpts=PTS/{speed:.2f}",
-            "-filter:a",
-            f"atempo={speed:.2f}",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "23",
-            "-pix_fmt",
-            "yuv420p",
-            "-force_key_frames",
-            f"expr:gte(t,n_forced*{SEG_SECONDS})",
-            "-sc_threshold",
-            "0",
-            "-maxrate",
-            "3200k",
-            "-bufsize",
-            "4800k",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-ac",
-            "2",
-            "-f",
-            "hls",
-            "-hls_time",
-            str(SEG_SECONDS),
-            "-hls_list_size",
-            "0",
-            "-hls_playlist_type",
-            "event",
-            "-hls_segment_filename",
-            seg_pattern,
-            str(playlist),
-        ]
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        self._proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=creationflags,
-        )
-        self._job_id = job_id
-        self._job_dir = job_dir
+        seq: int | None = None,
+    ) -> str | None:
         exact_dur = await self._probe_hls_duration(source_url)
-        effective_orig = exact_dur if exact_dur > 0 else orig_duration_s
-        rem_orig = max(0.0, effective_orig - start_sec) if effective_orig > 0 else 0.0
-        self._duration = (rem_orig / speed) if rem_orig > 0 else 0.0
+        if self.is_stale(seq):
+            return None
+        async with self._lock:
+            if self.is_stale(seq):
+                return None
+            self.stop()
+            job_id = secrets.token_hex(8)
+            job_dir = self.root / job_id
+            job_dir.mkdir(parents=True, exist_ok=True)
+            playlist = job_dir / "index.m3u8"
+            seg_pattern = str(job_dir / "seg_%04d.ts")
+
+            cmd = [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+            ]
+            if source_url.startswith(("http://", "https://")):
+                cmd += [
+                    "-reconnect",
+                    "1",
+                    "-reconnect_streamed",
+                    "1",
+                    "-reconnect_delay_max",
+                    "5",
+                    "-rw_timeout",
+                    "15000000",
+                ]
+            if start_sec >= 15:
+                cmd += ["-ss", str(start_sec)]
+            cmd += [
+                "-i",
+                source_url,
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0?",
+                "-filter:v",
+                f"setpts=PTS/{speed:.2f}",
+                "-filter:a",
+                f"atempo={speed:.2f}",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "23",
+                "-pix_fmt",
+                "yuv420p",
+                "-force_key_frames",
+                f"expr:gte(t,n_forced*{SEG_SECONDS})",
+                "-sc_threshold",
+                "0",
+                "-maxrate",
+                "3200k",
+                "-bufsize",
+                "4800k",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ac",
+                "2",
+                "-f",
+                "hls",
+                "-hls_time",
+                str(SEG_SECONDS),
+                "-hls_list_size",
+                "0",
+                "-hls_playlist_type",
+                "event",
+                "-hls_segment_filename",
+                seg_pattern,
+                str(playlist),
+            ]
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+            )
+            self._job_id = job_id
+            self._job_dir = job_dir
+            effective_orig = exact_dur if exact_dur > 0 else orig_duration_s
+            rem_orig = max(0.0, effective_orig - start_sec) if effective_orig > 0 else 0.0
+            self._duration = (rem_orig / speed) if rem_orig > 0 else 0.0
 
         # Wait until seg_0000.ts is fully finalized (seg_0001.ts started or ffmpeg exited)
         seg0 = job_dir / "seg_0000.ts"
         seg1 = job_dir / "seg_0001.ts"
         for _ in range(75):
-            if self._proc.poll() is not None:
+            if self.is_stale(seq) or self._job_id != job_id:
+                return None
+            if self._proc is None or self._proc.poll() is not None:
                 break
             if seg0.exists() and seg1.exists():
                 return job_id
             await asyncio.sleep(0.2)
+        if self.is_stale(seq) or self._job_id != job_id:
+            return None
         if seg0.exists() or playlist.exists():
             return job_id
         self.stop()

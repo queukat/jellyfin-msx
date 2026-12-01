@@ -1778,6 +1778,7 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
         identifier(item_id)
         limit_key = "play:" + device.device_id
         state.limit(limit_key, 12)
+        play_seq = speed_streamer.next_seq()
         try:
             stream_url, decision = await resolve(
                 jellyfin, device, item_id, force, subtitle, media_source_id
@@ -1827,14 +1828,22 @@ def create_app(settings: Settings | None = None, transport=None, state: State | 
                     src_input = stream_url
                 orig_dur = float(decision.get("duration_s") or 0.0)
                 job_id = await speed_streamer.start(
-                    src_input, speed_streamer.speed, orig_duration_s=orig_dur, start_sec=start_sec
+                    src_input,
+                    speed_streamer.speed,
+                    orig_duration_s=orig_dur,
+                    start_sec=start_sec,
+                    seq=play_seq,
                 )
+                if job_id is None:
+                    # A newer play.json request superseded this one; do not disturb active playback
+                    return wrapped({"url": stream_url, "label": player_label})
                 final_url = device_url(secret, f"speed-hls/{job_id}/index.m3u8")
                 player_label = f"{{txt:{PURPLE}:{speed_streamer.speed:g}x}} • {player_label}"
             except Exception as exc:
                 raise PortalError(502, f"Failed to start {speed_streamer.speed:g}x stream: {exc}") from None
         else:
-            speed_streamer.stop()
+            if not speed_streamer.is_stale(play_seq):
+                speed_streamer.stop()
             if decision.get("mode") == "DirectHLS":
                 try:
                     cache_id = await hls_prefetcher.start(stream_url)
